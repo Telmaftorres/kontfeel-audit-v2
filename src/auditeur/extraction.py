@@ -323,6 +323,18 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
             val = ligne.css_first(regle.valeur) if regle.valeur else None
             if lib is not None and val is not None:
                 pe.caracteristiques.append(Caracteristique(_texte(lib), _texte(val)))
+    elif regle and regle.mode == "puces" and regle.lignes:
+        for puce in arbre.css(regle.lignes):
+            if zone(puce):
+                continue
+            texte = _texte(puce)
+            if not texte:
+                continue
+            libelle, sep, valeur = texte.partition(regle.separateur)
+            if sep and libelle.strip() and valeur.strip():
+                pe.caracteristiques.append(Caracteristique(libelle.strip(), valeur.strip()))
+            else:
+                pe.caracteristiques.append(Caracteristique("", texte))
     elif regle and regle.mode == "dl" and regle.conteneur:
         for bloc in arbre.css(regle.conteneur):
             libelle = None

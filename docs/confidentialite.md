@@ -20,8 +20,11 @@ Dans l'espace de travail privé (chemin indiqué par `AUDIT_ESPACE` dans `.env`)
    et les fichiers `.env` sont exclus.
 2. **Hook pre-commit** : avant chaque commit, `auditeur.publication --index`
    contrôle les fichiers prêts à être validés.
-3. **Hook pre-push** : avant chaque envoi, `auditeur.publication --suivis`
-   contrôle l'ensemble des fichiers suivis.
+3. **Hook pre-push** : avant chaque envoi, `auditeur.publication --historique`
+   contrôle **tout l'historique** : chaque version de chaque fichier de chaque
+   commit (une donnée ajoutée puis effacée reste dans l'historique), les
+   messages de commit, les noms d'auteurs, et exige des adresses e-mail
+   « noreply » GitHub.
 
 Le contrôle bloque : extensions de données, `.env`, HTML hors des données de
 test, fichiers de plus de 512 Ko, secrets apparents (clés d'API, jetons, clés

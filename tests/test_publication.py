@@ -2,8 +2,12 @@
 telles quelles dans le dépôt."""
 
 import re
+import shutil
+import subprocess
 
-from auditeur.publication import verifier_contenu
+import pytest
+
+from auditeur.publication import verifier_contenu, verifier_historique
 
 PRIVES = [re.compile("client-confidentiel", re.IGNORECASE)]
 
@@ -53,6 +57,49 @@ def test_motifs_prives():
     assert _raisons("docs/a.md", b"ligne 1\nmention de Client-Confidentiel\n", PRIVES) == [
         "motif confidentiel n°1 de la liste privée"
     ]
+
+
+def _git(depot, *args, email="fictif@users.noreply.github.com"):
+    env = {"GIT_AUTHOR_NAME": "Fictif", "GIT_AUTHOR_EMAIL": email,
+           "GIT_COMMITTER_NAME": "Fictif", "GIT_COMMITTER_EMAIL": email}
+    import os
+
+    subprocess.run(["git", *args], cwd=depot, check=True, capture_output=True, env={**os.environ, **env})
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git absent")
+def test_historique_complet(tmp_path):
+    depot = tmp_path / "depot"
+    depot.mkdir()
+    _git(depot, "init", "-q")
+    (depot / "a.md").write_text("propre\n", encoding="utf-8")
+    _git(depot, "add", "a.md")
+    _git(depot, "commit", "-q", "-m", "premier commit")
+    assert verifier_historique(depot, PRIVES)[2] == []
+
+    # Une fuite ajoutée puis effacée reste dans l'historique : elle doit être trouvée.
+    (depot / "a.md").write_text("client-confidentiel\n", encoding="utf-8")
+    _git(depot, "commit", "-q", "-am", "fuite")
+    (depot / "a.md").write_text("propre\n", encoding="utf-8")
+    _git(depot, "commit", "-q", "-am", "nettoyage", email="quelqu.un" + "@" + "fournisseur-mail.fr")
+    n_commits, _, alertes = verifier_historique(depot, PRIVES)
+    raisons = [str(a) for a in alertes]
+    assert n_commits == 3
+    assert any("a.md" in r and "motif confidentiel" in r for r in raisons)
+    assert sum("noreply" in r for r in raisons) == 2  # auteur et validateur du dernier commit
+    assert all("fournisseur-mail" not in r for r in raisons)  # la valeur n'est jamais affichée
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git absent")
+def test_message_de_commit_controle(tmp_path):
+    depot = tmp_path / "depot"
+    depot.mkdir()
+    _git(depot, "init", "-q")
+    (depot / "a.md").write_text("propre\n", encoding="utf-8")
+    _git(depot, "add", "a.md")
+    _git(depot, "commit", "-q", "-m", "Correction pour Client-Confidentiel")
+    alertes = verifier_historique(depot, PRIVES)[2]
+    assert [a.fichier for a in alertes] == [alertes[0].fichier] and "message" in alertes[0].fichier
 
 
 def test_taille_maximale():

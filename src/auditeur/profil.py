@@ -29,11 +29,12 @@ class TypePage:
 
 @dataclass(frozen=True)
 class RegleCaracteristiques:
-    mode: str           # "lignes" ou "dl"
+    mode: str            # "lignes", "dl" ou "puces"
     conteneur: str = ""  # mode dl : bloc <dl>
-    lignes: str = ""     # mode lignes : une ligne par caractéristique
+    lignes: str = ""     # modes lignes et puces : un élément par caractéristique
     libelle: str = ""    # mode lignes : sélecteur du libellé dans la ligne
     valeur: str = ""     # mode lignes : sélecteur de la valeur dans la ligne
+    separateur: str = ":"  # mode puces : « Libellé : valeur » ; sans séparateur, libellé vide
 
 
 @dataclass(frozen=True)
@@ -102,14 +103,15 @@ def profil_depuis_dict(d: dict) -> Profil:
     carac = d.get("caracteristiques")
     regle = None
     if carac and carac.get("mode"):
-        if carac["mode"] not in ("lignes", "dl"):
-            raise ValueError("caracteristiques.mode doit valoir « lignes » ou « dl ».")
+        if carac["mode"] not in ("lignes", "dl", "puces"):
+            raise ValueError("caracteristiques.mode doit valoir « lignes », « dl » ou « puces ».")
         regle = RegleCaracteristiques(
             mode=carac["mode"],
             conteneur=carac.get("conteneur", ""),
             lignes=carac.get("lignes", ""),
             libelle=carac.get("libelle", ""),
             valeur=carac.get("valeur", ""),
+            separateur=carac.get("separateur", ":") or ":",
         )
     ident = d.get("identifiants", {})
     return Profil(

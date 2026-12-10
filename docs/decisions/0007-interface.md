@@ -1,6 +1,11 @@
 # 0007 — Interface : application web locale
 
-**Statut** : proposée, à valider avant développement
+**Statut** : adoptée (validée le 2026-12-10) — développement progressif
+
+Modules visés, construits un à un : tableau de bord, explorateur des pages,
+gestion des collectes, audit qualité, vérification visuelle, audit SEO et
+marketing, historique des décisions, exports, paramètres et sauvegardes.
+Interface entièrement en français, professionnelle et sobre.
 
 ## Contexte
 

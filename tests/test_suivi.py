@@ -57,8 +57,17 @@ def test_migrations_idempotentes(espace):
     v = version_schema(cx)
     cx.close()
     cx = connecter(chemin_base(espace))
-    assert version_schema(cx) == v == 1
+    assert version_schema(cx) == v == 2
     cx.close()
+
+
+def test_problematique_absente_du_releve_signalee_sans_suppression(cx, releve, tmp_path):
+    charger_references(cx, releve)
+    reduit = tmp_path / "reduit.toml"
+    reduit.write_text('[[probleme]]\ncode = "P01"\nstatut = "termine_transmis"\n', encoding="utf-8")
+    b = charger_references(cx, reduit)
+    assert b.problemes_absents_du_releve == ["P02"]
+    assert cx.execute("SELECT COUNT(*) FROM probleme WHERE code = 'P02'").fetchone()[0] == 1
 
 
 def test_rechargement_sans_doublon_ni_renumerotation(cx, releve, profil):

@@ -42,6 +42,24 @@ def test_import_refuse_collecte_existante(cx, espace, profil):
         _importer(cx, espace, profil, "collecte_a")
 
 
+def test_controle_extraction(cx, espace, profil):
+    from auditeur.controle import CRITERES, generer_controle
+
+    _importer(cx, espace, profil, "collecte_a")
+    dossier = nouveau_dossier_resultats(espace, "controle")
+    grille, rapport = generer_controle(cx, "collecte_a", dossier)
+    import csv
+
+    lignes = list(csv.reader(grille.read_text(encoding="utf-8-sig").splitlines(), delimiter=";"))
+    assert len(lignes) == 1 + 2 * len(CRITERES)  # en-tête + 2 pages × critères, une ligne chacune
+    contenu = rapport.read_text(encoding="utf-8")
+    assert "Présentoir fictif en carton" in contenu
+    assert "<img" not in contenu  # aucune ressource du site chargée automatiquement
+    assert "Avis clients" in contenu  # zone exclue signalée
+    with pytest.raises(FileExistsError):
+        generer_controle(cx, "collecte_a", dossier)
+
+
 def test_comparaison(cx, espace, profil):
     _importer(cx, espace, profil, "collecte_a")
     _importer(cx, espace, profil, "collecte_b")

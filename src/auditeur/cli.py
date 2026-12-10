@@ -16,6 +16,7 @@ from .base import connecter, version_schema
 from .collecte import CollecteRefusee, collecter
 from .comparaison import comparer, exporter
 from .config import EspaceIntrouvable, resoudre_espace
+from .controle import generer_controle
 from .espace import chemin_base, initialiser_espace, nouveau_dossier_resultats
 from .extraction import extraire_collecte
 from .importation import importer_dossier
@@ -56,7 +57,7 @@ def cmd_etat(espace: Path, args) -> int:
     print(f"Espace : {espace}  —  schéma v{version_schema(cx)}")
     print("\nCollectes :")
     lignes = cx.execute(
-        "SELECT c.id, c.origine, c.profil, COUNT(p.id) AS n, "
+        "SELECT c.id, c.origine, c.nature, c.profil, COUNT(p.id) AS n, "
         "SUM(CASE WHEN e.page_id IS NOT NULL THEN 1 ELSE 0 END) AS x "
         "FROM collecte c LEFT JOIN page p ON p.collecte_id = c.id "
         "LEFT JOIN page_extraite e ON e.page_id = p.id GROUP BY c.id ORDER BY c.id"
@@ -64,7 +65,8 @@ def cmd_etat(espace: Path, args) -> int:
     if not lignes:
         print("  (aucune)")
     for r in lignes:
-        print(f"  {r['id']:<14} {r['origine']:<9} profil {r['profil']:<10} {r['n']} pages, {r['x'] or 0} extraites")
+        print(f"  {r['id']:<22} {r['origine']:<9} {r['nature']:<9} profil {r['profil']:<10} "
+              f"{r['n']} pages, {r['x'] or 0} extraites")
     print("\nProblématiques :")
     problemes = cx.execute("SELECT code, intitule, statut FROM probleme ORDER BY code").fetchall()
     if not problemes:
@@ -95,6 +97,9 @@ def cmd_references(espace: Path, args) -> int:
     print(f"Références chargées depuis {fichier.name} : {b.problemes} problématiques, {b.constats} constats, "
           f"{b.transmissions_ajoutees} transmissions ajoutées ({b.transmissions_existantes} déjà connues), "
           f"{b.points} points en attente.")
+    if b.problemes_absents_du_releve:
+        print(f"  ⚠ En base mais absentes du relevé : {', '.join(b.problemes_absents_du_releve)} "
+              "(non supprimées automatiquement).")
     return 0
 
 
@@ -118,13 +123,24 @@ def cmd_extraire(espace: Path, args) -> int:
     return 1 if b.erreurs else 0
 
 
+def lire_liste_urls(chemin: Path) -> list[str]:
+    """Une URL par ligne ; lignes vides et commentaires (#) ignorés ; texte après l'URL ignoré."""
+    urls = []
+    for ligne in chemin.read_text(encoding="utf-8-sig").splitlines():
+        ligne = ligne.split("#", 1)[0].strip()
+        if ligne:
+            urls.append(ligne.split()[0])
+    return urls
+
+
 def cmd_collecter(espace: Path, args) -> int:
     profil = _profil(espace, args.profil)
+    urls = lire_liste_urls(Path(args.urls)) if args.urls else None
     try:
         b = collecter(
             connecter(chemin_base(espace)), espace, profil, args.collecte,
             autorisation_explicite=args.autorisation_explicite, limite=args.limite,
-            description=args.description or "",
+            description=args.description or "", nature=args.nature, urls_imposees=urls,
         )
     except CollecteRefusee as e:
         print(f"Collecte refusée : {e}", file=sys.stderr)
@@ -141,6 +157,13 @@ def cmd_comparer(espace: Path, args) -> int:
     print(f"{len(comp.ajoutees)} pages ajoutées, {len(comp.supprimees)} supprimées, "
           f"{comp.pages_modifiees} modifiées ({len(comp.modifications)} changements).")
     print(f"Détail : {dossier}")
+    return 0
+
+
+def cmd_controler(espace: Path, args) -> int:
+    dossier = nouveau_dossier_resultats(espace, f"controle-extraction_{args.collecte}")
+    for f in generer_controle(connecter(chemin_base(espace)), args.collecte, dossier):
+        print(f"Créé : {f}")
     return 0
 
 
@@ -188,7 +211,13 @@ def construire_parseur() -> argparse.ArgumentParser:
                    help="confirme que la collecte a été autorisée")
     p.add_argument("--limite", type=int)
     p.add_argument("--description")
+    p.add_argument("--urls", help="fichier listant les URL à collecter (échantillon) au lieu des sitemaps")
+    p.add_argument("--nature", choices=("standard", "essai", "reference"), default="standard")
     p.set_defaults(f=cmd_collecter)
+
+    p = sp.add_parser("controler", help="rapport et grille de contrôle humain de l'extraction")
+    p.add_argument("--collecte", required=True)
+    p.set_defaults(f=cmd_controler)
 
     p = sp.add_parser("comparer", help="compare deux collectes")
     p.add_argument("avant")

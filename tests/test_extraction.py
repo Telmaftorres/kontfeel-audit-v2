@@ -102,6 +102,23 @@ def test_json_ld_invalide_conserve(profil):
     assert len(pe.donnees_structurees) == 1 and not pe.donnees_structurees[0].valide
 
 
+def test_caracteristiques_en_puces(profil):
+    from dataclasses import replace
+
+    from auditeur.profil import RegleCaracteristiques
+
+    html = (
+        "<html><body><div class='fiche'><ul>"
+        "<li>Matière : carton ondulé</li><li>Dimensions : 430 x 375 mm</li><li>Découpe à la forme</li>"
+        "</ul></div><div id='modale-devis'><ul><li>Délai : rapide</li></ul></div></body></html>"
+    ).encode()
+    regle = RegleCaracteristiques(mode="puces", lignes=".fiche li, #modale-devis li")
+    pe = extraire(html, "https://www.boutique-fictive.test/x", replace(profil, caracteristiques=regle))
+    assert [(c.libelle, c.valeur) for c in pe.caracteristiques] == [
+        ("Matière", "carton ondulé"), ("Dimensions", "430 x 375 mm"), ("", "Découpe à la forme"),
+    ]  # la puce située dans la fenêtre de devis est écartée
+
+
 def test_decodage():
     assert decoder("é".encode("utf-8")) == "é"
     assert decoder(b'<meta charset="iso-8859-1">\xe9') .endswith("é")

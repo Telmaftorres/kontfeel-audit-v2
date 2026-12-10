@@ -101,6 +101,31 @@ def test_refus_si_collecte_existe(cx, espace, profil):
     assert serveur.requetes == []
 
 
+def test_collecte_echantillon_sans_sitemap(cx, espace, profil):
+    serveur = FauxServeur()
+    urls = [f"{BASE}/presentoirs/presentoir-fictif", f"{BASE}/prive/interdit", "https://autre-site.test/x"]
+    bilan = collecter(cx, espace, replace(profil, sitemaps=()), "essai-fictif", autorisation_explicite=True,
+                      client=_client(serveur), attendre=lambda s: None, nature="essai", urls_imposees=urls)
+    chemins = [u.split(".test", 1)[1] for _, u in serveur.requetes]
+    assert chemins == ["/robots.txt", "/presentoirs/presentoir-fictif"]  # aucun sitemap lu
+    assert bilan.pages_enregistrees == 1 and bilan.ignorees_robots == 1 and bilan.hors_domaine == 1
+    assert cx.execute("SELECT nature FROM collecte WHERE id = 'essai-fictif'").fetchone()[0] == "essai"
+
+
+def test_liste_urls_vide_refusee(cx, espace, profil):
+    with pytest.raises(CollecteRefusee, match="vide"):
+        collecter(cx, espace, profil, "x", autorisation_explicite=True,
+                  client=_client(FauxServeur()), urls_imposees=[])
+
+
+def test_lecture_liste_urls(tmp_path):
+    from auditeur.cli import lire_liste_urls
+
+    f = tmp_path / "urls.txt"
+    f.write_text("# commentaire\n\nhttps://a.test/1   # accueil\nhttps://a.test/2\n", encoding="utf-8")
+    assert lire_liste_urls(f) == ["https://a.test/1", "https://a.test/2"]
+
+
 def test_delai_minimum_impose():
     from auditeur.profil import profil_depuis_dict
 

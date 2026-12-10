@@ -14,4 +14,5 @@ consignées dans l'espace de travail privé, dossier `decisions/`.
 | [0004](0004-collecte-verrouillee.md) | Collecte en lecture seule, doublement verrouillée, séparée de l'extraction | adoptée |
 | [0005](0005-identifiants-et-journal.md) | Identifiants externes conservés, journal en ajout seul | adoptée |
 | [0006](0006-controle-publication.md) | Liste blanche Git et contrôle avant publication | adoptée |
-| [0007](0007-interface.md) | Interface : application web locale | proposée |
+| [0007](0007-interface.md) | Interface : application web locale (FastAPI + HTMX) | adoptée |
+| [0008](0008-echantillon-et-controle.md) | Collecte d'échantillon, nature des collectes, contrôle humain de l'extraction | adoptée |

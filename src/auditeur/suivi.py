@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .base import maintenant
@@ -34,6 +34,7 @@ class BilanReferences:
     transmissions_ajoutees: int = 0
     transmissions_existantes: int = 0
     points: int = 0
+    problemes_absents_du_releve: list[str] = field(default_factory=list)
 
 
 def _verifier(motif, valeur: str, quoi: str) -> None:
@@ -92,6 +93,11 @@ def charger_references(cx: sqlite3.Connection, chemin: Path, profil: Profil | No
                 (pt["cle"], pt.get("probleme"), pt["description"], pt.get("origine"), t),
             )
             bilan.points += 1
+    # Rien n'est supprimé automatiquement : on signale seulement les écarts.
+    codes_releve = {p["code"] for p in d.get("probleme", [])}
+    bilan.problemes_absents_du_releve = sorted(
+        r["code"] for r in cx.execute("SELECT code FROM probleme") if r["code"] not in codes_releve
+    )
     return bilan
 
 

@@ -12,7 +12,8 @@ Les messages indiquent le fichier, la ligne et la raison, jamais la valeur trouv
 
 Utilisation :
     python -m auditeur.publication --index          # fichiers prêts à être validés (hook pre-commit)
-    python -m auditeur.publication --suivis         # tous les fichiers suivis par Git (hook pre-push)
+    python -m auditeur.publication --suivis         # tous les fichiers suivis par Git
+    python -m auditeur.publication --historique     # tout l'historique, messages et auteurs (hook pre-push)
     python -m auditeur.publication --installer-hooks
 """
 
@@ -129,6 +130,45 @@ def fichiers_suivis(racine: Path) -> list[tuple[str, bytes]]:
     return [(n, (racine / n).read_bytes()) for n in noms if n and (racine / n).is_file()]
 
 
+SUFFIXE_NOREPLY = "@users.noreply.github.com"
+
+
+def verifier_historique(racine: Path, motifs_prives: list[re.Pattern[str]]) -> tuple[int, int, list[Alerte]]:
+    """Contrôle tout l'historique : chaque version de chaque fichier de chaque commit,
+    les messages de commit, les noms et les adresses e-mail des auteurs.
+
+    Renvoie (nombre de commits, nombre de versions de fichiers, alertes).
+    """
+    alertes: list[Alerte] = []
+    commits = _git(racine, "rev-list", "--all").decode("ascii").split()
+    vus: set[tuple[str, str]] = set()
+    for c in commits:
+        for entree in _git(racine, "ls-tree", "-r", "-z", c).decode("utf-8").split("\0"):
+            if not entree:
+                continue
+            meta, chemin = entree.split("\t", 1)
+            _, type_objet, sha = meta.split()
+            if type_objet != "blob" or (sha, chemin) in vus:
+                continue
+            vus.add((sha, chemin))
+            for a in verifier_contenu(chemin, _git(racine, "cat-file", "blob", sha), motifs_prives):
+                alertes.append(Alerte(f"{a.fichier} (commit {c[:7]})", a.ligne, a.raison))
+
+    journal = _git(racine, "log", "--all", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e").decode("utf-8")
+    for bloc in journal.split("\x1e"):
+        bloc = bloc.strip("\n")
+        if not bloc:
+            continue
+        h, nom_a, mail_a, nom_c, mail_c, message = bloc.split("\x1f", 5)
+        for role, mail in (("auteur", mail_a), ("validateur", mail_c)):
+            if not mail.lower().endswith(SUFFIXE_NOREPLY):
+                alertes.append(Alerte(f"commit {h[:7]}", None, f"adresse e-mail du {role} autre que « noreply » GitHub"))
+        texte = f"{nom_a}\n{nom_c}\n{message}".encode("utf-8")
+        for a in verifier_contenu("message.txt", texte, motifs_prives):
+            alertes.append(Alerte(f"commit {h[:7]} (auteur ou message)", None, a.raison))
+    return len(commits), len(vus), alertes
+
+
 HOOK = """#!/bin/sh
 # Installé par auditeur.publication : vérification avant {quoi}.
 if [ -x ".venv/Scripts/python.exe" ]; then PY=".venv/Scripts/python.exe"; else PY=".venv/bin/python"; fi
@@ -141,7 +181,7 @@ def installer_hooks(racine: Path) -> list[Path]:
     if not dossier.is_dir():
         raise FileNotFoundError("Dépôt Git introuvable : lancez d'abord « git init ».")
     installes = []
-    for nom, quoi, option in (("pre-commit", "chaque commit", "--index"), ("pre-push", "chaque envoi", "--suivis")):
+    for nom, quoi, option in (("pre-commit", "chaque commit", "--index"), ("pre-push", "chaque envoi", "--historique")):
         chemin = dossier / nom
         chemin.write_text(HOOK.format(quoi=quoi, option=option), encoding="utf-8", newline="\n")
         chemin.chmod(0o755)
@@ -154,10 +194,15 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--index", action="store_true", help="fichiers prêts à être validés")
     g.add_argument("--suivis", action="store_true", help="tous les fichiers suivis par Git")
+    g.add_argument("--historique", action="store_true",
+                   help="tout l'historique : fichiers de chaque commit, messages, auteurs (hook pre-push)")
     g.add_argument("--installer-hooks", action="store_true", help="installe les hooks pre-commit et pre-push")
     ap.add_argument("--espace", help="espace de travail (motifs confidentiels)")
     args = ap.parse_args(argv)
     racine = RACINE_DEPOT
+    for flux in (sys.stdout, sys.stderr):
+        if hasattr(flux, "reconfigure"):
+            flux.reconfigure(encoding="utf-8")
 
     if args.installer_hooks:
         for h in installer_hooks(racine):
@@ -171,14 +216,19 @@ def main(argv: list[str] | None = None) -> int:
         print("Sans la liste des motifs confidentiels, la vérification ne peut pas être complète.", file=sys.stderr)
         return 2
 
-    fichiers = fichiers_index(racine) if args.index else fichiers_suivis(racine)
-    alertes = [a for nom, contenu in fichiers for a in verifier_contenu(nom, contenu, motifs)]
+    if args.historique:
+        n_commits, n_versions, alertes = verifier_historique(racine, motifs)
+        perimetre = f"{n_commits} commit(s), {n_versions} version(s) de fichiers, messages et auteurs"
+    else:
+        fichiers = fichiers_index(racine) if args.index else fichiers_suivis(racine)
+        alertes = [a for nom, contenu in fichiers for a in verifier_contenu(nom, contenu, motifs)]
+        perimetre = f"{len(fichiers)} fichier(s)"
     if alertes:
-        print(f"PUBLICATION BLOQUÉE : {len(alertes)} alerte(s) sur {len(fichiers)} fichier(s).", file=sys.stderr)
+        print(f"PUBLICATION BLOQUÉE : {len(alertes)} alerte(s) — {perimetre}.", file=sys.stderr)
         for a in alertes:
             print(f"  - {a}", file=sys.stderr)
         return 1
-    print(f"Vérification de publication : {len(fichiers)} fichier(s) contrôlé(s), aucune alerte.")
+    print(f"Vérification de publication : {perimetre} contrôlé(s), aucune alerte.")
     return 0
 
 

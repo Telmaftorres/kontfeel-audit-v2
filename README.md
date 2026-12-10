@@ -34,13 +34,19 @@ uv run pytest                    # tests (données fictives uniquement)
 | `audit references` | charge le relevé de suivi (`references/suivi.toml`) | non |
 | `audit importer-dossier` | importe des pages HTML locales avec un manifeste CSV | non |
 | `audit extraire` | (re)calcule l'extraction d'une collecte depuis le HTML brut | non |
+| `audit controler` | rapport et grille de contrôle humain de l'extraction | non |
 | `audit comparer A B` | compare deux collectes, export CSV dans `resultats/` | non |
 | `audit sauvegarder` | archive datée de la base et des réglages | non |
-| `audit collecter` | collecte le site — **verrouillée par défaut** | oui (GET) |
+| `audit collecter` | collecte le site (sitemaps ou `--urls` pour un échantillon) — **verrouillée par défaut** | oui (GET) |
 
 La collecte exige deux autorisations distinctes : `collecte_autorisee = true`
 dans le profil **et** l'option `--autorisation-explicite`. Elle n'envoie que
 des requêtes GET, respecte `robots.txt` et un délai minimal entre requêtes.
+Une collecte porte une nature (`standard`, `essai`, `reference`) qui
+distingue les échantillons de réglage des collectes de référence.
+
+Contrôles de publication : `python -m auditeur.publication --index`
+(commit), `--historique` (avant envoi : tout l'historique, messages et auteurs).
 
 ## Documentation
 

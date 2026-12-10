@@ -45,14 +45,22 @@ class BilanCollecte:
     avertissements: list[str] = field(default_factory=list)
 
 
-def creer_collecte(cx: sqlite3.Connection, collecte_id: str, profil: str, origine: str, description: str = "") -> None:
+NATURES = ("standard", "essai", "reference")
+
+
+def creer_collecte(
+    cx: sqlite3.Connection, collecte_id: str, profil: str, origine: str, description: str = "",
+    nature: str = "standard",
+) -> None:
     valider_identifiant(collecte_id, "Identifiant de collecte")
+    if nature not in NATURES:
+        raise ValueError(f"Nature de collecte invalide : {nature} (attendu : {', '.join(NATURES)})")
     if cx.execute("SELECT 1 FROM collecte WHERE id = ?", (collecte_id,)).fetchone():
         raise CollecteRefusee(f"La collecte « {collecte_id} » existe déjà : choisissez un autre identifiant.")
     with cx:
         cx.execute(
-            "INSERT INTO collecte (id, profil, origine, debut, description, cree_le) VALUES (?, ?, ?, ?, ?, ?)",
-            (collecte_id, profil, origine, maintenant(), description, maintenant()),
+            "INSERT INTO collecte (id, profil, origine, nature, debut, description, cree_le) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (collecte_id, profil, origine, nature, maintenant(), description, maintenant()),
         )
 
 
@@ -149,8 +157,12 @@ def collecter(
     client: httpx.Client | None = None,
     limite: int | None = None,
     description: str = "",
+    nature: str = "standard",
+    urls_imposees: list[str] | None = None,
     attendre: Callable[[float], None] = time.sleep,
 ) -> BilanCollecte:
+    """Collecte les pages des sitemaps du profil, ou seulement `urls_imposees` si fournie
+    (échantillon : aucun sitemap n'est alors lu)."""
     if not profil.collecte_autorisee:
         raise CollecteRefusee(
             f"Le profil « {profil.nom} » est verrouillé (collecte_autorisee = false). "
@@ -158,8 +170,12 @@ def collecter(
         )
     if not autorisation_explicite:
         raise CollecteRefusee("Collecte refusée : l'autorisation explicite n'a pas été donnée.")
-    if not profil.sitemaps:
+    if urls_imposees is None and not profil.sitemaps:
         raise CollecteRefusee("Aucun sitemap n'est défini dans le profil.")
+    if urls_imposees is not None and not urls_imposees:
+        raise CollecteRefusee("La liste d'URL est vide.")
+    if nature not in NATURES:
+        raise ValueError(f"Nature de collecte invalide : {nature}")
     valider_identifiant(collecte_id, "Identifiant de collecte")
     if cx.execute("SELECT 1 FROM collecte WHERE id = ?", (collecte_id,)).fetchone():
         raise CollecteRefusee(f"La collecte « {collecte_id} » existe déjà.")
@@ -172,7 +188,7 @@ def collecter(
     try:
         c = _Client(http, profil.delai_secondes, attendre)
         robots = _robots(c, profil)
-        brutes = decouvrir_urls(c, profil)
+        brutes = list(urls_imposees) if urls_imposees is not None else decouvrir_urls(c, profil)
         urls, vues = [], set()
         for u in brutes:
             n = normaliser(u)
@@ -187,7 +203,7 @@ def collecter(
             urls = urls[:limite]
         bilan.urls_trouvees = len(urls)
 
-        creer_collecte(cx, collecte_id, profil.nom, "collecte", description)
+        creer_collecte(cx, collecte_id, profil.nom, "collecte", description, nature)
         for url in urls:
             if robots is not None and not robots.can_fetch(profil.agent, url):
                 bilan.ignorees_robots += 1

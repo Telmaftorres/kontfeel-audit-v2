@@ -8,7 +8,7 @@ appliquées automatiquement à l'ouverture.
 
 | Table | Contenu |
 |---|---|
-| `collecte` | identifiant choisi (ex. une date), profil, origine (`collecte`, `import`, `fictif`), début, fin |
+| `collecte` | identifiant choisi (ex. une date), profil, origine (`collecte`, `import`, `fictif`), nature (`standard`, `essai`, `reference`), début, fin |
 | `page` | une ligne par URL et par collecte : URL d'origine, URL normalisée (clé de comparaison), URL finale, statut HTTP, type de contenu, date, chemin du HTML brut, SHA-256, taille, erreur éventuelle |
 
 ## Extraction (recalculable)
@@ -20,7 +20,7 @@ appliquées automatiquement à l'ouverture.
 | `lien` | href, URL absolue, texte, type (web, ancre, mailto, tel…), interne ou externe, rel |
 | `image` | src (y compris chargement différé), URL absolue, alt, **présence** de l'attribut alt (absent ≠ vide), title, dimensions |
 | `video` | balise `video` ou iframe d'une plateforme vidéo |
-| `caracteristique` | libellé / valeur des caractéristiques techniques (règle définie dans le profil) |
+| `caracteristique` | libellé / valeur des caractéristiques techniques, valeur restituée sans modification (règle du profil : tableau, liste de définitions ou puces « Libellé : valeur ») |
 | `donnee_structuree` | JSON-LD brut, types déclarés, validité |
 
 Les tables `titre`, `lien`, `image` et `video` portent une colonne
