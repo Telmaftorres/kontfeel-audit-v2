@@ -1,0 +1,49 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Liste blanche : TOUT est ignoré, sauf ce qui est explicitement autorisé.
+# Un fichier ajouté à la racine n'est donc jamais publié par accident.
+# Les données, profils de site, décisions et résultats vivent dans l'espace
+# de travail privé, hors de ce dossier (voir docs/confidentialite.md).
+# ─────────────────────────────────────────────────────────────────────────────
+/*
+!/.gitignore
+!/.gitattributes
+!/.python-version
+!/.env.exemple
+!/pyproject.toml
+!/uv.lock
+!/README.md
+!/src/
+!/tests/
+!/docs/
+
+# Même dans les dossiers autorisés : jamais de données ni de secrets.
+.env
+.env.*
+!/.env.exemple
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.csv
+!/tests/fixtures/**/*.csv
+*.tsv
+*.xlsx
+*.xls
+*.ods
+*.gz
+*.zip
+*.7z
+*.jsonl
+*.parquet
+*.pdf
+*.docx
+*.pem
+*.key
+
+# Fichiers techniques
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.DS_Store
+Thumbs.db

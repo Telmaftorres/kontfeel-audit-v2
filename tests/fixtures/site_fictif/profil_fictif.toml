@@ -1,0 +1,38 @@
+# DONNÉES FICTIVES — profil de test, sans lien avec un site réel.
+nom = "fictif"
+description = "Site fictif pour les tests automatiques"
+domaines = ["www.boutique-fictive.test"]
+url_depart = "https://www.boutique-fictive.test/"
+sitemaps = ["https://www.boutique-fictive.test/sitemap.xml"]
+collecte_autorisee = true
+delai_secondes = 1.0
+agent = "AuditeurSite-tests/0.1"
+
+[selecteurs]
+fil_ariane = "nav.fil-ariane a, nav.fil-ariane span"
+
+[caracteristiques]
+mode = "lignes"
+lignes = "table.caracteristiques tr"
+libelle = "th"
+valeur = "td"
+
+[[exclusions]]
+libelle = "Fenêtre de demande de devis"
+selecteur = "#modale-devis"
+
+[[exclusions]]
+libelle = "Avis clients"
+selecteur = ".avis-clients"
+
+[[types_page]]
+nom = "produit"
+motif = "^/presentoirs/[^/]+$"
+
+[[types_page]]
+nom = "article"
+motif = "^/blog/"
+
+[identifiants]
+probleme = "^P\\d{2}$"
+constat = "^FIC-\\d{3}$"

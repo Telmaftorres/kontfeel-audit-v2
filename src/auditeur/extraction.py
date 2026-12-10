@@ -1,0 +1,453 @@
+"""Extraction des données d'une page à partir de son HTML brut.
+
+L'extraction ne fait aucune requête réseau : elle peut être relancée à tout
+moment sur une collecte existante (nouvelles règles, nouveau profil) sans
+recollecter le site.
+
+Les éléments situés dans une zone d'exclusion du profil (fenêtre de devis,
+avis clients…) sont tout de même relevés, mais marqués (zone_exclue) et tenus
+à l'écart du texte éditorial et des compteurs.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from selectolax.lexbor import LexborHTMLParser, LexborNode
+
+from .base import maintenant
+from .profil import Profil
+from .stockage import lire_brut
+from .urls import absolue, chemin, hote, type_lien
+
+VERSION_EXTRACTION = "1"
+
+TITRES = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+HOTES_VIDEO = ("youtube.com", "youtube-nocookie.com", "youtu.be", "vimeo.com", "dailymotion.com")
+BLOCS = {
+    "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+    "hr", "li", "main", "nav", "ol", "p", "pre", "section", "table", "td", "th", "tr", "ul",
+}
+MOT = re.compile(r"\w+(?:['’-]\w+)*")
+
+
+@dataclass
+class Titre:
+    niveau: int
+    texte: str
+    zone_exclue: str | None
+
+
+@dataclass
+class Lien:
+    href: str
+    url_absolue: str | None
+    texte: str
+    type_lien: str
+    interne: bool | None
+    rel: str | None
+    zone_exclue: str | None
+
+
+@dataclass
+class Image:
+    src: str | None
+    url_absolue: str | None
+    alt: str | None
+    alt_present: bool
+    titre: str | None
+    largeur: str | None
+    hauteur: str | None
+    zone_exclue: str | None
+
+
+@dataclass
+class Video:
+    balise: str
+    src: str
+    url_absolue: str | None
+    titre: str | None
+    zone_exclue: str | None
+
+
+@dataclass
+class Caracteristique:
+    libelle: str
+    valeur: str
+
+
+@dataclass
+class DonneeStructuree:
+    format: str
+    types: list[str]
+    contenu: str
+    valide: bool
+
+
+@dataclass
+class PageExtraite:
+    type_page: str | None = None
+    langue: str | None = None
+    titre: str | None = None
+    meta_description: str | None = None
+    meta_robots: str | None = None
+    canonical: str | None = None
+    og_titre: str | None = None
+    og_description: str | None = None
+    og_image: str | None = None
+    h1: str | None = None
+    nb_h1: int = 0
+    fil_ariane: list[str] = field(default_factory=list)
+    texte_editorial: str = ""
+    nb_mots: int = 0
+    zones_exclues: dict[str, int] = field(default_factory=dict)
+    titres: list[Titre] = field(default_factory=list)
+    liens: list[Lien] = field(default_factory=list)
+    images: list[Image] = field(default_factory=list)
+    videos: list[Video] = field(default_factory=list)
+    caracteristiques: list[Caracteristique] = field(default_factory=list)
+    donnees_structurees: list[DonneeStructuree] = field(default_factory=list)
+
+
+# ───────────── outils ─────────────
+
+def decoder(contenu: bytes) -> str:
+    """Décode le HTML : UTF-8 (avec ou sans BOM), sinon charset déclaré, sinon Windows-1252."""
+    try:
+        return contenu.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    m = re.search(rb"charset\s*=\s*[\"']?([A-Za-z0-9_-]+)", contenu[:4096])
+    if m:
+        try:
+            return contenu.decode(m.group(1).decode("ascii"), errors="replace")
+        except LookupError:
+            pass
+    return contenu.decode("cp1252", errors="replace")
+
+
+def _espaces(texte: str | None) -> str:
+    return " ".join((texte or "").split())
+
+
+def _texte(noeud: LexborNode) -> str:
+    return _espaces(noeud.text(deep=True, separator=" "))
+
+
+def _attr(noeud: LexborNode, nom: str) -> str | None:
+    v = noeud.attributes.get(nom)
+    return v.strip() if isinstance(v, str) else v
+
+
+def _vide_a_none(v: str | None) -> str | None:
+    return v if v else None
+
+
+def _types_jsonld(donnee) -> list[str]:
+    elements = donnee if isinstance(donnee, list) else [donnee]
+    a_plat = []
+    for e in elements:
+        if isinstance(e, dict):
+            a_plat.append(e)
+            graphe = e.get("@graph")
+            if isinstance(graphe, list):
+                a_plat.extend(x for x in graphe if isinstance(x, dict))
+    types = []
+    for e in a_plat:
+        t = e.get("@type")
+        for x in t if isinstance(t, list) else [t]:
+            if isinstance(x, str) and x not in types:
+                types.append(x)
+    return types
+
+
+def _position(valeur) -> float:
+    try:
+        return float(valeur)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fil_depuis_jsonld(donnee) -> list[str]:
+    elements = list(donnee) if isinstance(donnee, list) else [donnee]
+    for e in list(elements):
+        if isinstance(e, dict) and isinstance(e.get("@graph"), list):
+            elements.extend(e["@graph"])
+    for e in elements:
+        if isinstance(e, dict) and e.get("@type") == "BreadcrumbList":
+            items = sorted(
+                (i for i in e.get("itemListElement", []) if isinstance(i, dict)),
+                key=lambda i: _position(i.get("position")),
+            )
+            noms = []
+            for i in items:
+                nom = i.get("name")
+                if not nom and isinstance(i.get("item"), dict):
+                    nom = i["item"].get("name")
+                if nom:
+                    noms.append(_espaces(str(nom)))
+            return noms
+    return []
+
+
+# ───────────── extraction ─────────────
+
+def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
+    arbre = LexborHTMLParser(decoder(contenu))
+    pe = PageExtraite(type_page=profil.type_de_page(chemin(url)))
+
+    base_el = arbre.css_first("base[href]")
+    base = absolue(url, _attr(base_el, "href") or "") if base_el else url
+
+    # Zones d'exclusion : identifiant mémoire du nœud → libellé de l'exclusion.
+    exclus: dict[int, str] = {}
+    for ex in profil.exclusions:
+        if not ex.selecteur:
+            continue
+        noeuds = arbre.css(ex.selecteur)
+        pe.zones_exclues[ex.libelle] = len(noeuds)
+        for n in noeuds:
+            exclus.setdefault(n.mem_id, ex.libelle)
+
+    def zone(n: LexborNode) -> str | None:
+        courant = n
+        while courant is not None:
+            libelle = exclus.get(courant.mem_id)
+            if libelle:
+                return libelle
+            courant = courant.parent
+        return None
+
+    # En-tête
+    if arbre.root is not None:
+        pe.langue = _vide_a_none(_attr(arbre.root, "lang"))
+    t = arbre.css_first("title")
+    pe.titre = _texte(t) if t else None
+    metas: dict[str, str] = {}
+    for m in arbre.css("meta"):
+        cle = (_attr(m, "name") or _attr(m, "property") or "").lower()
+        if cle and cle not in metas:
+            metas[cle] = _espaces(_attr(m, "content"))
+    pe.meta_description = metas.get("description")
+    pe.meta_robots = metas.get("robots")
+    pe.og_titre = metas.get("og:title")
+    pe.og_description = metas.get("og:description")
+    pe.og_image = metas.get("og:image")
+    for l in arbre.css("link[rel]"):
+        if "canonical" in (_attr(l, "rel") or "").lower().split() and _attr(l, "href"):
+            pe.canonical = absolue(base, _attr(l, "href"))
+            break
+
+    # Parcours unique, dans l'ordre du document
+    for n in arbre.root.traverse() if arbre.root is not None else []:
+        tag = n.tag
+        if tag in TITRES:
+            pe.titres.append(Titre(TITRES[tag], _texte(n), zone(n)))
+        elif tag == "a" and "href" in n.attributes:
+            href = _attr(n, "href") or ""
+            tl = type_lien(href)
+            abs_ = absolue(base, href) if tl == "web" else None
+            texte = _texte(n) or _attr(n, "aria-label") or _attr(n, "title") or ""
+            pe.liens.append(Lien(
+                href=href, url_absolue=abs_, texte=texte, type_lien=tl,
+                interne=profil.est_interne(hote(abs_)) if abs_ else None,
+                rel=_vide_a_none(_attr(n, "rel")), zone_exclue=zone(n),
+            ))
+        elif tag == "img":
+            src = _attr(n, "src")
+            if not src or src.startswith("data:"):
+                src = next(
+                    (_attr(n, a) for a in ("data-src", "data-lazy-src", "data-original") if _attr(n, a)),
+                    src,
+                )
+            if not src and _attr(n, "srcset"):
+                src = _attr(n, "srcset").split(",")[0].strip().split(" ")[0]
+            present = "alt" in n.attributes
+            pe.images.append(Image(
+                src=src or None,
+                url_absolue=absolue(base, src) if src and not src.startswith("data:") else None,
+                alt=(_attr(n, "alt") or "") if present else None,
+                alt_present=present,
+                titre=_vide_a_none(_attr(n, "title")),
+                largeur=_vide_a_none(_attr(n, "width")),
+                hauteur=_vide_a_none(_attr(n, "height")),
+                zone_exclue=zone(n),
+            ))
+        elif tag == "video":
+            src = _attr(n, "src")
+            if not src:
+                source = n.css_first("source[src]")
+                src = _attr(source, "src") if source else None
+            if src:
+                pe.videos.append(Video("video", src, absolue(base, src), _vide_a_none(_attr(n, "title")), zone(n)))
+        elif tag == "iframe":
+            src = _attr(n, "src") or _attr(n, "data-src")
+            if src:
+                abs_ = absolue(base, src)
+                h = hote(abs_)
+                if any(h == v or h.endswith("." + v) for v in HOTES_VIDEO):
+                    pe.videos.append(Video("iframe", src, abs_, _vide_a_none(_attr(n, "title")), zone(n)))
+
+    editoriaux = [t for t in pe.titres if t.niveau == 1 and t.zone_exclue is None]
+    pe.nb_h1 = len(editoriaux)
+    pe.h1 = editoriaux[0].texte if editoriaux else None
+
+    # Données structurées
+    for s in arbre.css('script[type="application/ld+json"]'):
+        brut = (s.text(deep=True) or "").strip()
+        try:
+            donnee = json.loads(brut)
+            pe.donnees_structurees.append(DonneeStructuree("json-ld", _types_jsonld(donnee), brut, True))
+            if not pe.fil_ariane:
+                pe.fil_ariane = _fil_depuis_jsonld(donnee)
+        except json.JSONDecodeError:
+            pe.donnees_structurees.append(DonneeStructuree("json-ld", [], brut, False))
+
+    # Fil d'Ariane : le sélecteur du profil prime sur les données structurées
+    if profil.fil_ariane:
+        fil = [_texte(n) for n in arbre.css(profil.fil_ariane)]
+        fil = [x for x in fil if x]
+        if fil:
+            pe.fil_ariane = fil
+
+    # Caractéristiques techniques
+    regle = profil.caracteristiques
+    if regle and regle.mode == "lignes" and regle.lignes:
+        for ligne in arbre.css(regle.lignes):
+            lib = ligne.css_first(regle.libelle) if regle.libelle else None
+            val = ligne.css_first(regle.valeur) if regle.valeur else None
+            if lib is not None and val is not None:
+                pe.caracteristiques.append(Caracteristique(_texte(lib), _texte(val)))
+    elif regle and regle.mode == "dl" and regle.conteneur:
+        for bloc in arbre.css(regle.conteneur):
+            libelle = None
+            for enfant in bloc.iter():
+                if enfant.tag == "dt":
+                    libelle = _texte(enfant)
+                elif enfant.tag == "dd" and libelle is not None:
+                    pe.caracteristiques.append(Caracteristique(libelle, _texte(enfant)))
+
+    # Texte éditorial
+    if profil.contenu_principal:
+        racines = arbre.css(profil.contenu_principal)
+    else:
+        racines = [arbre.body] if arbre.body is not None else []
+    morceaux = [_texte_editorial(r, exclus, set(profil.zones_techniques)) for r in racines]
+    pe.texte_editorial = "\n".join(m for m in morceaux if m)
+    pe.nb_mots = len(MOT.findall(pe.texte_editorial))
+    return pe
+
+
+def _texte_editorial(racine: LexborNode, exclus: dict[int, str], techniques: set[str]) -> str:
+    """Texte de la zone, sans les zones exclues ni techniques ; un bloc par ligne."""
+    morceaux: list[str] = []
+    pile: list[LexborNode | str] = [racine]
+    while pile:
+        n = pile.pop()
+        if isinstance(n, str):
+            morceaux.append(n)
+            continue
+        if n.mem_id in exclus:
+            continue
+        tag = n.tag
+        if tag == "-text":
+            morceaux.append(n.text_content or "")
+            continue
+        if tag.startswith("-") or tag in techniques:
+            continue
+        enfants = []
+        enfant = n.child
+        while enfant is not None:
+            enfants.append(enfant)
+            enfant = enfant.next
+        if tag in BLOCS:
+            pile.append("\n")
+        pile.extend(reversed(enfants))
+        if tag in BLOCS:
+            pile.append("\n")
+    lignes = (_espaces(l) for l in "".join(morceaux).split("\n"))
+    return "\n".join(l for l in lignes if l)
+
+
+# ───────────── enregistrement ─────────────
+
+TABLES_EXTRACTION = ("titre", "lien", "image", "video", "caracteristique", "donnee_structuree", "page_extraite")
+
+
+def enregistrer_extraction(cx: sqlite3.Connection, page_id: int, pe: PageExtraite) -> None:
+    """Remplace l'extraction d'une page (le HTML brut, lui, n'est jamais touché)."""
+    with cx:
+        for table in TABLES_EXTRACTION:
+            cx.execute(f"DELETE FROM {table} WHERE page_id = ?", (page_id,))
+        cx.execute(
+            "INSERT INTO page_extraite (page_id, version_extraction, extrait_le, type_page, langue, titre, "
+            "meta_description, meta_robots, canonical, og_titre, og_description, og_image, h1, nb_h1, "
+            "fil_ariane, texte_editorial, nb_mots, zones_exclues) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (page_id, VERSION_EXTRACTION, maintenant(), pe.type_page, pe.langue, pe.titre,
+             pe.meta_description, pe.meta_robots, pe.canonical, pe.og_titre, pe.og_description,
+             pe.og_image, pe.h1, pe.nb_h1, json.dumps(pe.fil_ariane, ensure_ascii=False),
+             pe.texte_editorial, pe.nb_mots, json.dumps(pe.zones_exclues, ensure_ascii=False)),
+        )
+        cx.executemany(
+            "INSERT INTO titre (page_id, ordre, niveau, texte, zone_exclue) VALUES (?,?,?,?,?)",
+            [(page_id, i, t.niveau, t.texte, t.zone_exclue) for i, t in enumerate(pe.titres)],
+        )
+        cx.executemany(
+            "INSERT INTO lien (page_id, ordre, href, url_absolue, texte, type_lien, interne, rel, zone_exclue) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            [(page_id, i, l.href, l.url_absolue, l.texte, l.type_lien,
+              None if l.interne is None else int(l.interne), l.rel, l.zone_exclue)
+             for i, l in enumerate(pe.liens)],
+        )
+        cx.executemany(
+            "INSERT INTO image (page_id, ordre, src, url_absolue, alt, alt_present, titre, largeur, hauteur, "
+            "zone_exclue) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [(page_id, i, im.src, im.url_absolue, im.alt, int(im.alt_present), im.titre, im.largeur,
+              im.hauteur, im.zone_exclue) for i, im in enumerate(pe.images)],
+        )
+        cx.executemany(
+            "INSERT INTO video (page_id, ordre, balise, src, url_absolue, titre, zone_exclue) VALUES (?,?,?,?,?,?,?)",
+            [(page_id, i, v.balise, v.src, v.url_absolue, v.titre, v.zone_exclue) for i, v in enumerate(pe.videos)],
+        )
+        cx.executemany(
+            "INSERT INTO caracteristique (page_id, ordre, libelle, valeur) VALUES (?,?,?,?)",
+            [(page_id, i, c.libelle, c.valeur) for i, c in enumerate(pe.caracteristiques)],
+        )
+        cx.executemany(
+            "INSERT INTO donnee_structuree (page_id, ordre, format, types, contenu, valide) VALUES (?,?,?,?,?,?)",
+            [(page_id, i, d.format, json.dumps(d.types, ensure_ascii=False), d.contenu, int(d.valide))
+             for i, d in enumerate(pe.donnees_structurees)],
+        )
+
+
+@dataclass
+class BilanExtraction:
+    pages_extraites: int = 0
+    pages_ignorees: int = 0
+    erreurs: list[str] = field(default_factory=list)
+
+
+def extraire_collecte(cx: sqlite3.Connection, espace: Path, collecte_id: str, profil: Profil) -> BilanExtraction:
+    bilan = BilanExtraction()
+    pages = cx.execute(
+        "SELECT id, url, url_finale, statut_http, type_contenu, fichier_brut FROM page WHERE collecte_id = ? ORDER BY id",
+        (collecte_id,),
+    ).fetchall()
+    for p in pages:
+        html = (p["type_contenu"] or "text/html").lower().startswith(("text/html", "application/xhtml"))
+        ok = p["statut_http"] is None or 200 <= p["statut_http"] < 300
+        if not p["fichier_brut"] or not html or not ok:
+            bilan.pages_ignorees += 1
+            continue
+        try:
+            pe = extraire(lire_brut(espace, p["fichier_brut"]), p["url_finale"] or p["url"], profil)
+            enregistrer_extraction(cx, p["id"], pe)
+            bilan.pages_extraites += 1
+        except Exception as e:  # une page défectueuse ne doit pas bloquer la collecte entière
+            bilan.erreurs.append(f"{p['url']} : {type(e).__name__}: {e}")
+    return bilan
