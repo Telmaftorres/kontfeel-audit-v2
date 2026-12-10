@@ -10,6 +10,7 @@ Garanties :
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 import urllib.robotparser
@@ -20,7 +21,7 @@ from pathlib import Path
 import httpx
 
 from .base import maintenant
-from .espace import valider_identifiant
+from .espace import ecrire_nouveau_fichier, valider_identifiant
 from .profil import Profil
 from .sitemap import analyser_sitemap
 from .stockage import chemin_brut_relatif, ecrire_brut
@@ -43,6 +44,9 @@ class BilanCollecte:
     hors_domaine: int = 0
     requetes: int = 0
     avertissements: list[str] = field(default_factory=list)
+    redirections_non_suivies: list[tuple[str, str]] = field(default_factory=list)
+    journal: list[dict] = field(default_factory=list)
+    fichier_journal: Path | None = None
 
 
 NATURES = ("standard", "essai", "reference")
@@ -76,6 +80,8 @@ def enregistrer_page(
     url_finale: str | None = None,
     recupere_le: str | None = None,
     erreur: str | None = None,
+    redirections: list[str] | None = None,
+    redirection_vers: str | None = None,
 ) -> int:
     url_n = normaliser(url)
     fichier = sha = taille = None
@@ -86,41 +92,79 @@ def enregistrer_page(
     with cx:
         cur = cx.execute(
             "INSERT INTO page (collecte_id, url, url_normalisee, url_finale, statut_http, type_contenu, "
-            "recupere_le, fichier_brut, sha256_brut, taille_brut, erreur) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "recupere_le, fichier_brut, sha256_brut, taille_brut, erreur, redirections, redirection_vers) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (collecte_id, url, url_n, url_finale, statut_http, type_contenu,
-             recupere_le or maintenant(), fichier, sha, taille, erreur),
+             recupere_le or maintenant(), fichier, sha, taille, erreur,
+             json.dumps(redirections) if redirections else None, redirection_vers),
         )
     return cur.lastrowid
 
 
 class _Client:
-    """Enveloppe GET uniquement, avec délai entre requêtes."""
+    """Enveloppe GET uniquement : délai entre requêtes, aucune redirection suivie
+    implicitement, journal de chaque requête."""
 
     def __init__(self, client: httpx.Client, delai: float, attendre: Callable[[float], None]):
         self._client = client
         self._delai = delai
         self._attendre = attendre
         self.requetes = 0
+        self.journal: list[dict] = []
 
-    def get(self, url: str) -> httpx.Response:
+    def get(self, url: str, role: str) -> httpx.Response:
         if self.requetes:
             self._attendre(self._delai)
         self.requetes += 1
-        return self._client.get(url)
+        entree = {"n": self.requetes, "horodatage": maintenant(), "methode": "GET", "role": role, "url": url}
+        debut = time.perf_counter()
+        try:
+            r = self._client.get(url, follow_redirects=False)
+        except httpx.HTTPError as e:
+            entree.update(duree_ms=round((time.perf_counter() - debut) * 1000), erreur=f"{type(e).__name__}: {e}")
+            self.journal.append(entree)
+            raise
+        entree.update(
+            duree_ms=round((time.perf_counter() - debut) * 1000),
+            statut=r.status_code,
+            type_contenu=r.headers.get("content-type"),
+            taille=len(r.content),
+        )
+        if r.has_redirect_location:
+            entree["redirection_vers"] = str(r.url.join(r.headers["location"]))
+        self.journal.append(entree)
+        return r
+
+    def get_avec_redirections(
+        self, url: str, role: str, profil: Profil, max_redirections: int
+    ) -> tuple[httpx.Response, list[str]]:
+        """Suit au plus `max_redirections` redirections, uniquement vers les domaines du profil."""
+        r = self.get(url, role)
+        chaine: list[str] = []
+        while r.has_redirect_location and len(chaine) < max_redirections:
+            cible = str(r.url.join(r.headers["location"]))
+            if not profil.est_interne(hote(cible)) or cible in chaine:
+                break
+            chaine.append(cible)
+            r = self.get(cible, "redirection")
+        return r, chaine
 
 
-def _robots(client: _Client, profil: Profil) -> urllib.robotparser.RobotFileParser | None:
+def _robots(client: _Client, profil: Profil, max_redirections: int) -> urllib.robotparser.RobotFileParser | None:
+    """robots.txt : 4xx → tout autorisé ; 401/403, 5xx, erreur réseau ou redirection
+    non suivie → rien autorisé (prudence : aucune page ne sera demandée)."""
     if not profil.respecter_robots:
         return None
     base = profil.url_depart or profil.sitemaps[0]
     url = normaliser(str(httpx.URL(base).join("/robots.txt")))
     rp = urllib.robotparser.RobotFileParser(url)
     try:
-        r = client.get(url)
+        r, _ = client.get_avec_redirections(url, "robots", profil, max_redirections)
     except httpx.HTTPError:
-        rp.allow_all = True
+        rp.disallow_all = True
+        rp.modified()
         return rp
-    if r.status_code in (401, 403):
+    if r.status_code in (401, 403) or r.status_code >= 500 or r.has_redirect_location:
         rp.disallow_all = True
     elif r.status_code >= 400:
         rp.allow_all = True
@@ -130,7 +174,7 @@ def _robots(client: _Client, profil: Profil) -> urllib.robotparser.RobotFilePars
     return rp
 
 
-def decouvrir_urls(client: _Client, profil: Profil) -> list[str]:
+def decouvrir_urls(client: _Client, profil: Profil, max_redirections: int) -> list[str]:
     a_lire = list(profil.sitemaps)
     vus: set[str] = set()
     urls: list[str] = []
@@ -139,7 +183,7 @@ def decouvrir_urls(client: _Client, profil: Profil) -> list[str]:
         if sm in vus:
             continue
         vus.add(sm)
-        r = client.get(sm)
+        r, _ = client.get_avec_redirections(sm, "sitemap", profil, max_redirections)
         r.raise_for_status()
         contenu = analyser_sitemap(r.content)
         a_lire.extend(contenu.sous_sitemaps)
@@ -159,10 +203,14 @@ def collecter(
     description: str = "",
     nature: str = "standard",
     urls_imposees: list[str] | None = None,
+    max_redirections: int = 5,
     attendre: Callable[[float], None] = time.sleep,
 ) -> BilanCollecte:
     """Collecte les pages des sitemaps du profil, ou seulement `urls_imposees` si fournie
-    (échantillon : aucun sitemap n'est alors lu)."""
+    (échantillon : aucun sitemap n'est alors lu).
+
+    Avec max_redirections = 0, aucune redirection n'est suivie : la réponse 3xx et sa
+    destination sont enregistrées, sans requête supplémentaire."""
     if not profil.collecte_autorisee:
         raise CollecteRefusee(
             f"Le profil « {profil.nom} » est verrouillé (collecte_autorisee = false). "
@@ -180,15 +228,21 @@ def collecter(
     if cx.execute("SELECT 1 FROM collecte WHERE id = ?", (collecte_id,)).fetchone():
         raise CollecteRefusee(f"La collecte « {collecte_id} » existe déjà.")
 
+    if max_redirections < 0:
+        raise ValueError("max_redirections doit être positif ou nul.")
+
     propre = client is None
-    http = client or httpx.Client(
-        headers={"User-Agent": profil.agent}, timeout=30.0, follow_redirects=True
-    )
+    http = client or httpx.Client(headers={"User-Agent": profil.agent}, timeout=30.0)
     bilan = BilanCollecte(collecte_id)
+    c = _Client(http, profil.delai_secondes, attendre)
     try:
-        c = _Client(http, profil.delai_secondes, attendre)
-        robots = _robots(c, profil)
-        brutes = list(urls_imposees) if urls_imposees is not None else decouvrir_urls(c, profil)
+        robots = _robots(c, profil, max_redirections)
+        if robots is not None and robots.disallow_all:
+            raise CollecteRefusee(
+                "robots.txt illisible, redirigé ou interdisant tout : aucune page n'est demandée. "
+                "Voir le journal des requêtes."
+            )
+        brutes = list(urls_imposees) if urls_imposees is not None else decouvrir_urls(c, profil, max_redirections)
         urls, vues = [], set()
         for u in brutes:
             n = normaliser(u)
@@ -209,25 +263,45 @@ def collecter(
                 bilan.ignorees_robots += 1
                 continue
             try:
-                r = c.get(url)
+                r, chaine = c.get_avec_redirections(url, "page", profil, max_redirections)
             except httpx.HTTPError as e:
                 enregistrer_page(cx, espace, collecte_id, url, contenu=None, erreur=f"{type(e).__name__}: {e}")
                 bilan.erreurs += 1
                 continue
+            vers = str(r.url.join(r.headers["location"])) if r.has_redirect_location else None
             enregistrer_page(
                 cx, espace, collecte_id, url,
                 contenu=r.content,
                 statut_http=r.status_code,
                 type_contenu=r.headers.get("content-type"),
                 url_finale=str(r.url),
+                redirections=chaine,
+                redirection_vers=vers,
             )
             bilan.pages_enregistrees += 1
+            if vers:
+                bilan.redirections_non_suivies.append((url, vers))
             if r.status_code >= 400:
                 bilan.erreurs += 1
         with cx:
             cx.execute("UPDATE collecte SET fin = ? WHERE id = ?", (maintenant(), collecte_id))
-        bilan.requetes = c.requetes
     finally:
+        bilan.requetes = c.requetes
+        bilan.journal = c.journal
+        if c.journal:
+            bilan.fichier_journal = ecrire_journal(espace, collecte_id, c.journal)
         if propre:
             http.close()
     return bilan
+
+
+def ecrire_journal(espace: Path, collecte_id: str, journal: list[dict]) -> Path:
+    """Journal des requêtes (une ligne JSON par requête), écrit même en cas d'erreur.
+    Un journal existant n'est jamais remplacé : un suffixe numéroté est ajouté."""
+    dossier = espace / "collectes" / collecte_id
+    cible, n = dossier / "journal_requetes.jsonl", 2
+    while cible.exists():
+        cible = dossier / f"journal_requetes_{n}.jsonl"
+        n += 1
+    contenu = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in journal)
+    return ecrire_nouveau_fichier(cible, contenu)

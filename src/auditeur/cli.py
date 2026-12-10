@@ -141,12 +141,17 @@ def cmd_collecter(espace: Path, args) -> int:
             connecter(chemin_base(espace)), espace, profil, args.collecte,
             autorisation_explicite=args.autorisation_explicite, limite=args.limite,
             description=args.description or "", nature=args.nature, urls_imposees=urls,
+            max_redirections=args.redirections,
         )
     except CollecteRefusee as e:
         print(f"Collecte refusée : {e}", file=sys.stderr)
         return 2
     print(f"Collecte « {b.collecte_id} » : {b.pages_enregistrees}/{b.urls_trouvees} pages, {b.erreurs} erreurs, "
           f"{b.ignorees_robots} exclues par robots.txt, {b.hors_domaine} hors domaine, {b.requetes} requêtes GET.")
+    for de, vers in b.redirections_non_suivies:
+        print(f"  ↪ redirection non suivie : {de} → {vers}")
+    if b.fichier_journal:
+        print(f"Journal des requêtes : {b.fichier_journal}")
     return 0
 
 
@@ -213,6 +218,8 @@ def construire_parseur() -> argparse.ArgumentParser:
     p.add_argument("--description")
     p.add_argument("--urls", help="fichier listant les URL à collecter (échantillon) au lieu des sitemaps")
     p.add_argument("--nature", choices=("standard", "essai", "reference"), default="standard")
+    p.add_argument("--redirections", type=int, default=5,
+                   help="nombre maximal de redirections suivies (0 : aucune, la destination est seulement notée)")
     p.set_defaults(f=cmd_collecter)
 
     p = sp.add_parser("controler", help="rapport et grille de contrôle humain de l'extraction")

@@ -112,6 +112,69 @@ def test_collecte_echantillon_sans_sitemap(cx, espace, profil):
     assert cx.execute("SELECT nature FROM collecte WHERE id = 'essai-fictif'").fetchone()[0] == "essai"
 
 
+class ServeurRedirections(FauxServeur):
+    def __call__(self, request):
+        chemin = request.url.path
+        if chemin == "/ancienne":
+            self.requetes.append((request.method, str(request.url)))
+            return httpx.Response(301, headers={"location": "/presentoirs/presentoir-fictif"})
+        if chemin == "/vers-ailleurs":
+            self.requetes.append((request.method, str(request.url)))
+            return httpx.Response(302, headers={"location": "https://autre-site.test/x"})
+        return super().__call__(request)
+
+
+def _collecte_redir(cx, espace, profil, serveur, max_redir, urls):
+    return collecter(cx, espace, replace(profil, sitemaps=()), "redir", autorisation_explicite=True,
+                     client=_client(serveur), attendre=lambda s: None, urls_imposees=urls,
+                     max_redirections=max_redir)
+
+
+def test_redirection_non_suivie_si_zero(cx, espace, profil):
+    serveur = ServeurRedirections()
+    bilan = _collecte_redir(cx, espace, profil, serveur, 0, [f"{BASE}/ancienne"])
+    assert [u.split(".test", 1)[1] for _, u in serveur.requetes] == ["/robots.txt", "/ancienne"]
+    assert bilan.redirections_non_suivies == [(f"{BASE}/ancienne", f"{BASE}/presentoirs/presentoir-fictif")]
+    page = cx.execute("SELECT statut_http, redirection_vers, redirections FROM page").fetchone()
+    assert page["statut_http"] == 301 and page["redirections"] is None
+    assert page["redirection_vers"].endswith("/presentoirs/presentoir-fictif")
+
+
+def test_redirection_interne_suivie_externe_jamais(cx, espace, profil):
+    serveur = ServeurRedirections()
+    _collecte_redir(cx, espace, profil, serveur, 5, [f"{BASE}/ancienne", f"{BASE}/vers-ailleurs"])
+    assert not any("autre-site" in u for _, u in serveur.requetes)
+    pages = {r["url"].rsplit("/", 1)[1]: r for r in cx.execute("SELECT * FROM page")}
+    assert pages["ancienne"]["statut_http"] == 200 and "presentoir-fictif" in pages["ancienne"]["redirections"]
+    assert pages["vers-ailleurs"]["statut_http"] == 302
+
+
+def test_journal_des_requetes(cx, espace, profil):
+    import json as j
+
+    bilan = _collecte_redir(cx, espace, profil, ServeurRedirections(), 0,
+                            [f"{BASE}/presentoirs/presentoir-fictif", f"{BASE}/blog/absent", f"{BASE}/ancienne"])
+    lignes = [j.loads(l) for l in bilan.fichier_journal.read_text(encoding="utf-8").splitlines()]
+    assert [(l["role"], l["statut"]) for l in lignes] == [("robots", 200), ("page", 200), ("page", 404), ("page", 301)]
+    assert lignes[3]["redirection_vers"].endswith("/presentoirs/presentoir-fictif")
+    assert all(l["methode"] == "GET" and "duree_ms" in l and "horodatage" in l for l in lignes)
+
+
+def test_robots_en_erreur_aucune_page_demandee(cx, espace, profil):
+    class Robots500(FauxServeur):
+        def __call__(self, request):
+            if request.url.path == "/robots.txt":
+                self.requetes.append((request.method, str(request.url)))
+                return httpx.Response(503)
+            return super().__call__(request)
+
+    serveur = Robots500()
+    with pytest.raises(CollecteRefusee, match="robots"):
+        _collecte_redir(cx, espace, profil, serveur, 0, [f"{BASE}/presentoirs/presentoir-fictif"])
+    assert len(serveur.requetes) == 1  # seul robots.txt a été demandé
+    assert (espace / "collectes" / "redir" / "journal_requetes.jsonl").exists()  # journal écrit malgré l'erreur
+
+
 def test_liste_urls_vide_refusee(cx, espace, profil):
     with pytest.raises(CollecteRefusee, match="vide"):
         collecter(cx, espace, profil, "x", autorisation_explicite=True,
