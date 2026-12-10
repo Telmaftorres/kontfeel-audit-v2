@@ -57,7 +57,7 @@ def test_migrations_idempotentes(espace):
     v = version_schema(cx)
     cx.close()
     cx = connecter(chemin_base(espace))
-    assert version_schema(cx) == v == 3
+    assert version_schema(cx) == v == 4
     cx.close()
 
 

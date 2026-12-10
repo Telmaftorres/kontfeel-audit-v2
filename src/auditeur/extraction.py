@@ -24,7 +24,7 @@ from .profil import Profil
 from .stockage import lire_brut
 from .urls import absolue, chemin, hote, type_lien
 
-VERSION_EXTRACTION = "1"
+VERSION_EXTRACTION = "2"
 
 TITRES = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 HOTES_VIDEO = ("youtube.com", "youtube-nocookie.com", "youtu.be", "vimeo.com", "dailymotion.com")
@@ -41,6 +41,7 @@ class Titre:
     niveau: int
     texte: str
     zone_exclue: str | None
+    contexte: str = "autre"
 
 
 @dataclass
@@ -52,6 +53,7 @@ class Lien:
     interne: bool | None
     rel: str | None
     zone_exclue: str | None
+    contexte: str = "autre"
 
 
 @dataclass
@@ -63,6 +65,17 @@ class Image:
     titre: str | None
     largeur: str | None
     hauteur: str | None
+    zone_exclue: str | None
+    srcset: str | None = None
+    chargement: str = "normal"
+    categorie: str = "non_classee"
+    contexte: str = "autre"
+
+
+@dataclass
+class Bloc:
+    type: str
+    champs: dict[str, str]
     zone_exclue: str | None
 
 
@@ -112,9 +125,52 @@ class PageExtraite:
     videos: list[Video] = field(default_factory=list)
     caracteristiques: list[Caracteristique] = field(default_factory=list)
     donnees_structurees: list[DonneeStructuree] = field(default_factory=list)
+    open_graph: dict[str, str] = field(default_factory=dict)
+    date_publication: str | None = None
+    date_modification: str | None = None
+    source_dates: str | None = None
+    blocs: list[Bloc] = field(default_factory=list)
 
 
 # ───────────── outils ─────────────
+
+REPERES = {"nav": "navigation", "aside": "aside", "dialog": "dialogue"}
+
+
+def contexte_de(n: LexborNode) -> str:
+    """Zone de la page : navigation, aside, dialogue (repère le plus proche), sinon
+    principal (dans <main>), entete / pied (<header>/<footer> hors <main>), autre."""
+    courant = n.parent
+    vus: set[str] = set()
+    while courant is not None:
+        tag = courant.tag
+        if tag in REPERES:
+            return REPERES[tag]
+        vus.add(tag)
+        courant = courant.parent
+    if "main" in vus:
+        return "principal"
+    if "header" in vus:
+        return "entete"
+    if "footer" in vus:
+        return "pied"
+    return "autre"
+
+
+def _categorie_heuristique(src: str | None, alt: str | None, classes: str, ctx: str) -> str:
+    texte = f"{src or ''} {alt or ''} {classes}".lower()
+    if "logo" in texte:
+        return "logo"
+    if (src or "").lower().endswith(".svg") or (src or "").startswith("data:"):
+        return "decoratif"
+    if ctx in ("navigation", "entete"):
+        return "navigation"
+    if ctx == "pied":
+        return "pied_de_page"
+    return "non_classee"
+
+
+SEPARATEURS_FIL = re.compile(r"^[\s›»>/|·•-]*$")
 
 def decoder(contenu: bytes) -> str:
     """Décode le HTML : UTF-8 (avec ou sans BOM), sinon charset déclaré, sinon Windows-1252."""
@@ -166,6 +222,20 @@ def _types_jsonld(donnee) -> list[str]:
     return types
 
 
+def _chercher_cle(donnee, cle: str) -> str | None:
+    """Première valeur textuelle de `cle` dans un JSON-LD (objets, listes, @graph)."""
+    pile = [donnee]
+    while pile:
+        x = pile.pop(0)
+        if isinstance(x, dict):
+            if isinstance(x.get(cle), str):
+                return x[cle]
+            pile.extend(x.values())
+        elif isinstance(x, list):
+            pile.extend(x)
+    return None
+
+
 def _position(valeur) -> float:
     try:
         return float(valeur)
@@ -199,7 +269,7 @@ def _fil_depuis_jsonld(donnee) -> list[str]:
 
 def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
     arbre = LexborHTMLParser(decoder(contenu))
-    pe = PageExtraite(type_page=profil.type_de_page(chemin(url)))
+    pe = PageExtraite()
 
     base_el = arbre.css_first("base[href]")
     base = absolue(url, _attr(base_el, "href") or "") if base_el else url
@@ -223,6 +293,21 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
             courant = courant.parent
         return None
 
+    # Catégories d'images du profil : l'image elle-même ou un ancêtre doit correspondre.
+    categories: dict[int, str] = {}
+    for cat in profil.categories_images:
+        for n in arbre.css(cat.selecteur):
+            categories.setdefault(n.mem_id, cat.nom)
+
+    def categorie(n: LexborNode) -> str | None:
+        courant = n
+        while courant is not None:
+            nom = categories.get(courant.mem_id)
+            if nom:
+                return nom
+            courant = courant.parent
+        return None
+
     # En-tête
     if arbre.root is not None:
         pe.langue = _vide_a_none(_attr(arbre.root, "lang"))
@@ -238,6 +323,7 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
     pe.og_titre = metas.get("og:title")
     pe.og_description = metas.get("og:description")
     pe.og_image = metas.get("og:image")
+    pe.open_graph = {k: v for k, v in metas.items() if k.startswith("og:")}
     for l in arbre.css("link[rel]"):
         if "canonical" in (_attr(l, "rel") or "").lower().split() and _attr(l, "href"):
             pe.canonical = absolue(base, _attr(l, "href"))
@@ -247,36 +333,49 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
     for n in arbre.root.traverse() if arbre.root is not None else []:
         tag = n.tag
         if tag in TITRES:
-            pe.titres.append(Titre(TITRES[tag], _texte(n), zone(n)))
+            pe.titres.append(Titre(TITRES[tag], _texte(n), zone(n), contexte_de(n)))
         elif tag == "a" and "href" in n.attributes:
             href = _attr(n, "href") or ""
             tl = type_lien(href)
             abs_ = absolue(base, href) if tl == "web" else None
             texte = _texte(n) or _attr(n, "aria-label") or _attr(n, "title") or ""
+            if not texte:
+                img = n.css_first("img[alt]")
+                texte = _attr(img, "alt") or "" if img else ""
             pe.liens.append(Lien(
                 href=href, url_absolue=abs_, texte=texte, type_lien=tl,
                 interne=profil.est_interne(hote(abs_)) if abs_ else None,
-                rel=_vide_a_none(_attr(n, "rel")), zone_exclue=zone(n),
+                rel=_vide_a_none(_attr(n, "rel")), zone_exclue=zone(n), contexte=contexte_de(n),
             ))
         elif tag == "img":
             src = _attr(n, "src")
+            chargement = "differe-attribut" if (_attr(n, "loading") or "").lower() == "lazy" else "normal"
             if not src or src.startswith("data:"):
-                src = next(
+                differe = next(
                     (_attr(n, a) for a in ("data-src", "data-lazy-src", "data-original") if _attr(n, a)),
-                    src,
+                    None,
                 )
-            if not src and _attr(n, "srcset"):
-                src = _attr(n, "srcset").split(",")[0].strip().split(" ")[0]
+                if differe:
+                    src, chargement = differe, "differe-script"
+            srcset = _attr(n, "srcset") or _attr(n, "data-srcset")
+            if not src and srcset:
+                src = srcset.split(",")[0].strip().split(" ")[0]
             present = "alt" in n.attributes
+            alt = (_attr(n, "alt") or "") if present else None
+            ctx = contexte_de(n)
             pe.images.append(Image(
                 src=src or None,
                 url_absolue=absolue(base, src) if src and not src.startswith("data:") else None,
-                alt=(_attr(n, "alt") or "") if present else None,
+                alt=alt,
                 alt_present=present,
                 titre=_vide_a_none(_attr(n, "title")),
                 largeur=_vide_a_none(_attr(n, "width")),
                 hauteur=_vide_a_none(_attr(n, "height")),
                 zone_exclue=zone(n),
+                srcset=_vide_a_none(srcset),
+                chargement=chargement,
+                categorie=categorie(n) or _categorie_heuristique(src, alt, _attr(n, "class") or "", ctx),
+                contexte=ctx,
             ))
         elif tag == "video":
             src = _attr(n, "src")
@@ -298,6 +397,7 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
     pe.h1 = editoriaux[0].texte if editoriaux else None
 
     # Données structurées
+    dates_jsonld: dict[str, str] = {}
     for s in arbre.css('script[type="application/ld+json"]'):
         brut = (s.text(deep=True) or "").strip()
         try:
@@ -305,15 +405,53 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
             pe.donnees_structurees.append(DonneeStructuree("json-ld", _types_jsonld(donnee), brut, True))
             if not pe.fil_ariane:
                 pe.fil_ariane = _fil_depuis_jsonld(donnee)
+            for cle in ("datePublished", "dateModified"):
+                valeur = _chercher_cle(donnee, cle)
+                if valeur and cle not in dates_jsonld:
+                    dates_jsonld[cle] = valeur
         except json.JSONDecodeError:
             pe.donnees_structurees.append(DonneeStructuree("json-ld", [], brut, False))
+
+    # Dates : données structurées, puis balises meta article:*, puis <time datetime>
+    if dates_jsonld:
+        pe.date_publication = dates_jsonld.get("datePublished")
+        pe.date_modification = dates_jsonld.get("dateModified")
+        pe.source_dates = "json-ld"
+    elif metas.get("article:published_time") or metas.get("article:modified_time"):
+        pe.date_publication = metas.get("article:published_time")
+        pe.date_modification = metas.get("article:modified_time")
+        pe.source_dates = "meta"
+    else:
+        temps = arbre.css_first("main time[datetime]") or arbre.css_first("time[datetime]")
+        if temps is not None:
+            pe.date_publication = _attr(temps, "datetime")
+            pe.source_dates = "time"
 
     # Fil d'Ariane : le sélecteur du profil prime sur les données structurées
     if profil.fil_ariane:
         fil = [_texte(n) for n in arbre.css(profil.fil_ariane)]
-        fil = [x for x in fil if x]
+        fil = [x for x in fil if x and not SEPARATEURS_FIL.match(x)]
         if fil:
             pe.fil_ariane = fil
+
+    # Type de page (après le fil d'Ariane, dont la profondeur peut servir de critère)
+    pe.type_page = profil.type_de_page(
+        chemin(url), lambda s: arbre.css_first(s) is not None, len(pe.fil_ariane)
+    )
+
+    # Blocs répétés (ex. cartes produits)
+    for regle in profil.blocs:
+        for noeud in arbre.css(regle.selecteur):
+            champs: dict[str, str] = {}
+            for nom_champ, spec in regle.champs:
+                sel, _, attribut = spec.partition("@")
+                cible = noeud.css_first(sel) if sel else noeud
+                if cible is None:
+                    continue
+                valeur = _attr(cible, attribut) if attribut else _texte(cible)
+                if valeur:
+                    champs[nom_champ] = absolue(base, valeur) if attribut in ("href", "src", "data-src") else valeur
+            pe.blocs.append(Bloc(regle.type, champs, zone(noeud)))
 
     # Caractéristiques techniques
     regle = profil.caracteristiques
@@ -388,7 +526,8 @@ def _texte_editorial(racine: LexborNode, exclus: dict[int, str], techniques: set
 
 # ───────────── enregistrement ─────────────
 
-TABLES_EXTRACTION = ("titre", "lien", "image", "video", "caracteristique", "donnee_structuree", "page_extraite")
+TABLES_EXTRACTION = ("titre", "lien", "image", "video", "caracteristique", "donnee_structuree", "bloc",
+                     "page_extraite")
 
 
 def enregistrer_extraction(cx: sqlite3.Connection, page_id: int, pe: PageExtraite) -> None:
@@ -399,28 +538,37 @@ def enregistrer_extraction(cx: sqlite3.Connection, page_id: int, pe: PageExtrait
         cx.execute(
             "INSERT INTO page_extraite (page_id, version_extraction, extrait_le, type_page, langue, titre, "
             "meta_description, meta_robots, canonical, og_titre, og_description, og_image, h1, nb_h1, "
-            "fil_ariane, texte_editorial, nb_mots, zones_exclues) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "fil_ariane, texte_editorial, nb_mots, zones_exclues, date_publication, date_modification, "
+            "source_dates, open_graph) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (page_id, VERSION_EXTRACTION, maintenant(), pe.type_page, pe.langue, pe.titre,
              pe.meta_description, pe.meta_robots, pe.canonical, pe.og_titre, pe.og_description,
              pe.og_image, pe.h1, pe.nb_h1, json.dumps(pe.fil_ariane, ensure_ascii=False),
-             pe.texte_editorial, pe.nb_mots, json.dumps(pe.zones_exclues, ensure_ascii=False)),
+             pe.texte_editorial, pe.nb_mots, json.dumps(pe.zones_exclues, ensure_ascii=False),
+             pe.date_publication, pe.date_modification, pe.source_dates,
+             json.dumps(pe.open_graph, ensure_ascii=False)),
         )
         cx.executemany(
-            "INSERT INTO titre (page_id, ordre, niveau, texte, zone_exclue) VALUES (?,?,?,?,?)",
-            [(page_id, i, t.niveau, t.texte, t.zone_exclue) for i, t in enumerate(pe.titres)],
+            "INSERT INTO titre (page_id, ordre, niveau, texte, zone_exclue, contexte) VALUES (?,?,?,?,?,?)",
+            [(page_id, i, t.niveau, t.texte, t.zone_exclue, t.contexte) for i, t in enumerate(pe.titres)],
         )
         cx.executemany(
-            "INSERT INTO lien (page_id, ordre, href, url_absolue, texte, type_lien, interne, rel, zone_exclue) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO lien (page_id, ordre, href, url_absolue, texte, type_lien, interne, rel, zone_exclue, "
+            "contexte) VALUES (?,?,?,?,?,?,?,?,?,?)",
             [(page_id, i, l.href, l.url_absolue, l.texte, l.type_lien,
-              None if l.interne is None else int(l.interne), l.rel, l.zone_exclue)
+              None if l.interne is None else int(l.interne), l.rel, l.zone_exclue, l.contexte)
              for i, l in enumerate(pe.liens)],
         )
         cx.executemany(
             "INSERT INTO image (page_id, ordre, src, url_absolue, alt, alt_present, titre, largeur, hauteur, "
-            "zone_exclue) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "zone_exclue, srcset, chargement, categorie, contexte) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(page_id, i, im.src, im.url_absolue, im.alt, int(im.alt_present), im.titre, im.largeur,
-              im.hauteur, im.zone_exclue) for i, im in enumerate(pe.images)],
+              im.hauteur, im.zone_exclue, im.srcset, im.chargement, im.categorie, im.contexte)
+             for i, im in enumerate(pe.images)],
+        )
+        cx.executemany(
+            "INSERT INTO bloc (page_id, ordre, type, champs, zone_exclue) VALUES (?,?,?,?,?)",
+            [(page_id, i, b.type, json.dumps(b.champs, ensure_ascii=False), b.zone_exclue)
+             for i, b in enumerate(pe.blocs)],
         )
         cx.executemany(
             "INSERT INTO video (page_id, ordre, balise, src, url_absolue, titre, zone_exclue) VALUES (?,?,?,?,?,?,?)",

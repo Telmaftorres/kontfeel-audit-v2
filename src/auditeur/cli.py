@@ -23,6 +23,7 @@ from .importation import importer_dossier
 from .profil import charger_profil, chemin_profil
 from .sauvegarde import sauvegarder
 from .suivi import ProblematiqueCloturee, charger_references
+from .verification import generer_verification
 
 LIBELLES_STATUT = {
     "a_venir": "à venir",
@@ -172,6 +173,13 @@ def cmd_controler(espace: Path, args) -> int:
     return 0
 
 
+def cmd_verifier(espace: Path, args) -> int:
+    dossier = nouveau_dossier_resultats(espace, f"verification_{args.collecte}")
+    for f in generer_verification(connecter(chemin_base(espace)), espace, args.collecte, dossier):
+        print(f"Créé : {f}")
+    return 0
+
+
 def cmd_sauvegarder(espace: Path, args) -> int:
     print(f"Sauvegarde créée : {sauvegarder(espace)}")
     return 0
@@ -225,6 +233,10 @@ def construire_parseur() -> argparse.ArgumentParser:
     p = sp.add_parser("controler", help="rapport et grille de contrôle humain de l'extraction")
     p.add_argument("--collecte", required=True)
     p.set_defaults(f=cmd_controler)
+
+    p = sp.add_parser("verifier", help="vérification croisée de l'extraction contre le HTML brut (sans réseau)")
+    p.add_argument("--collecte", required=True)
+    p.set_defaults(f=cmd_verifier)
 
     p = sp.add_parser("comparer", help="compare deux collectes")
     p.add_argument("avant")

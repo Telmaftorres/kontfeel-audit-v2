@@ -35,6 +35,7 @@ uv run pytest                    # tests (données fictives uniquement)
 | `audit importer-dossier` | importe des pages HTML locales avec un manifeste CSV | non |
 | `audit extraire` | (re)calcule l'extraction d'une collecte depuis le HTML brut | non |
 | `audit controler` | rapport et grille de contrôle humain de l'extraction | non |
+| `audit verifier` | vérification croisée de l'extraction contre le HTML brut (5 statuts par champ) | non |
 | `audit comparer A B` | compare deux collectes, export CSV dans `resultats/` | non |
 | `audit sauvegarder` | archive datée de la base et des réglages | non |
 | `audit collecter` | collecte le site (sitemaps ou `--urls` pour un échantillon) — **verrouillée par défaut** | oui (GET) |

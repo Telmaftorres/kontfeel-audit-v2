@@ -16,3 +16,4 @@ consignées dans l'espace de travail privé, dossier `decisions/`.
 | [0006](0006-controle-publication.md) | Liste blanche Git et contrôle avant publication | adoptée |
 | [0007](0007-interface.md) | Interface : application web locale (FastAPI + HTMX) | adoptée |
 | [0008](0008-echantillon-et-controle.md) | Collecte d'échantillon, nature des collectes, contrôle humain de l'extraction | adoptée |
+| [0009](0009-extraction-enrichie-et-verification.md) | Extraction enrichie, journal des requêtes, vérification croisée | adoptée |

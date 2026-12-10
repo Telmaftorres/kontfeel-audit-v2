@@ -23,8 +23,25 @@ class Exclusion:
 
 @dataclass(frozen=True)
 class TypePage:
+    """Toutes les conditions renseignées doivent être vraies ; la première règle satisfaite l'emporte."""
     nom: str
-    motif: re.Pattern[str]
+    motif: re.Pattern[str] | None = None   # sur le chemin de l'URL
+    selecteur: str = ""                     # élément présent dans la page
+    profondeur_fil: int | None = None       # nombre d'éléments du fil d'Ariane
+
+
+@dataclass(frozen=True)
+class CategorieImage:
+    nom: str
+    selecteur: str
+
+
+@dataclass(frozen=True)
+class RegleBloc:
+    """Bloc répété (ex. carte produit). champs : {nom: "sélecteur" ou "sélecteur@attribut"}."""
+    type: str
+    selecteur: str
+    champs: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -53,6 +70,8 @@ class Profil:
     caracteristiques: RegleCaracteristiques | None = None
     exclusions: tuple[Exclusion, ...] = ()
     types_page: tuple[TypePage, ...] = ()
+    categories_images: tuple[CategorieImage, ...] = ()
+    blocs: tuple[RegleBloc, ...] = ()
     motif_probleme: re.Pattern[str] | None = None
     motif_constat: re.Pattern[str] | None = None
     zones_techniques: tuple[str, ...] = field(default=ZONES_TECHNIQUES)
@@ -60,10 +79,15 @@ class Profil:
     def est_interne(self, hote: str) -> bool:
         return hote.lower() in self.domaines
 
-    def type_de_page(self, chemin: str) -> str | None:
+    def type_de_page(self, chemin: str, present=lambda selecteur: False, profondeur_fil: int = 0) -> str | None:
         for t in self.types_page:
-            if t.motif.search(chemin):
-                return t.nom
+            if t.motif is not None and not t.motif.search(chemin):
+                continue
+            if t.selecteur and not present(t.selecteur):
+                continue
+            if t.profondeur_fil is not None and t.profondeur_fil != profondeur_fil:
+                continue
+            return t.nom
         return None
 
     def avertissements(self) -> list[str]:
@@ -131,7 +155,20 @@ def profil_depuis_dict(d: dict) -> Profil:
             Exclusion(libelle=e["libelle"], selecteur=e.get("selecteur", "")) for e in d.get("exclusions", [])
         ),
         types_page=tuple(
-            TypePage(nom=t["nom"], motif=re.compile(t["motif"])) for t in d.get("types_page", [])
+            TypePage(
+                nom=t["nom"],
+                motif=re.compile(t["motif"]) if t.get("motif") else None,
+                selecteur=t.get("selecteur", ""),
+                profondeur_fil=t.get("profondeur_fil"),
+            )
+            for t in d.get("types_page", [])
+        ),
+        categories_images=tuple(
+            CategorieImage(nom=c["nom"], selecteur=c["selecteur"]) for c in d.get("categories_images", [])
+        ),
+        blocs=tuple(
+            RegleBloc(type=b["type"], selecteur=b["selecteur"], champs=tuple(b.get("champs", {}).items()))
+            for b in d.get("blocs", [])
         ),
         motif_probleme=_motif(ident.get("probleme")),
         motif_constat=_motif(ident.get("constat")),

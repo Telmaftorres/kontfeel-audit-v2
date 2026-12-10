@@ -9,21 +9,25 @@ appliquées automatiquement à l'ouverture.
 | Table | Contenu |
 |---|---|
 | `collecte` | identifiant choisi (ex. une date), profil, origine (`collecte`, `import`, `fictif`), nature (`standard`, `essai`, `reference`), début, fin |
-| `page` | une ligne par URL et par collecte : URL d'origine, URL normalisée (clé de comparaison), URL finale, statut HTTP, type de contenu, date, chemin du HTML brut, SHA-256, taille, erreur éventuelle |
+| `page` | une ligne par URL et par collecte : URL d'origine, URL normalisée (clé de comparaison), URL finale, statut HTTP, type de contenu, date, chemin du HTML brut, SHA-256, taille, erreur éventuelle, nombre de redirections suivies, redirection non suivie |
+
+Chaque collecte réseau a aussi son journal des requêtes :
+`collectes/<id>/journal_requetes.jsonl`.
 
 ## Extraction (recalculable)
 
 | Table | Contenu |
 |---|---|
-| `page_extraite` | type de page, langue, titre, méta-description, robots, canonical, Open Graph, premier H1 éditorial et nombre de H1, fil d'Ariane, texte éditorial, nombre de mots, zones exclues trouvées |
-| `titre` | H1 à H6 dans l'ordre du document |
-| `lien` | href, URL absolue, texte, type (web, ancre, mailto, tel…), interne ou externe, rel |
-| `image` | src (y compris chargement différé), URL absolue, alt, **présence** de l'attribut alt (absent ≠ vide), title, dimensions |
+| `page_extraite` | type de page, langue, titre, méta-description, robots, canonical, Open Graph (toutes les balises `og:`), premier H1 éditorial et nombre de H1, fil d'Ariane, texte éditorial, nombre de mots, zones exclues trouvées, dates de publication et de modification avec leur source |
+| `titre` | H1 à H6 dans l'ordre du document, avec leur contexte (principal, navigation, aside, dialogue, en-tête, pied) |
+| `lien` | href, URL absolue, texte, type (web, ancre, mailto, tel…), interne ou externe, rel, contexte |
+| `image` | src (y compris chargement différé), URL absolue, alt, **présence** de l'attribut alt (absent ≠ vide), title, dimensions, srcset, mode de chargement, catégorie, contexte |
+| `bloc` | blocs répétés définis par le profil (ex. cartes produits) : type et champs relevés (JSON) |
 | `video` | balise `video` ou iframe d'une plateforme vidéo |
 | `caracteristique` | libellé / valeur des caractéristiques techniques, valeur restituée sans modification (règle du profil : tableau, liste de définitions ou puces « Libellé : valeur ») |
 | `donnee_structuree` | JSON-LD brut, types déclarés, validité |
 
-Les tables `titre`, `lien`, `image` et `video` portent une colonne
+Les tables `titre`, `lien`, `image`, `video` et `bloc` portent une colonne
 `zone_exclue` : vide si l'élément appartient au contenu éditorial, sinon le
 libellé de l'exclusion qui le contient.
 
