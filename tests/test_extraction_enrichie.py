@@ -8,9 +8,9 @@ PROFIL = profil_depuis_dict({
     "domaines": ["www.boutique-fictive.test"],
     "selecteurs": {"contenu_principal": "main", "fil_ariane": "nav.fil a, nav.fil span"},
     "exclusions": [{"libelle": "Fenêtre de demande de devis", "selecteur": "#devis"}],
-    "categories_images": [
-        {"nom": "photo_produit", "selecteur": ".galerie .principale"},
-        {"nom": "miniature_galerie", "selecteur": ".galerie .vignettes"},
+    "fonctions_images": [
+        {"nom": "galerie", "selecteur": ".galerie .principale"},
+        {"nom": "miniature", "selecteur": ".galerie .vignettes"},
         {"nom": "carte_produit", "selecteur": ".carte"},
     ],
     "blocs": [{"type": "carte_produit", "selecteur": "article.carte",
@@ -64,13 +64,13 @@ def test_contexte_des_liens():
 
 def test_images_categories_chargement_srcset():
     imgs = {i.url_absolue.rsplit("/", 1)[1]: i for i in _pe().images}
-    assert imgs["logo.svg"].categorie == "logo"
-    assert imgs["menu.webp"].categorie == "navigation" and imgs["menu.webp"].chargement == "differe-script"
-    assert imgs["p1.jpg"].categorie == "carte_produit"
-    assert imgs["certif.webp"].categorie == "pied_de_page"
-    principale = next(i for i in _pe().images if i.categorie == "photo_produit")
+    assert imgs["logo.svg"].fonction == "logo"
+    assert imgs["menu.webp"].fonction == "navigation" and imgs["menu.webp"].chargement == "differe-script"
+    assert imgs["p1.jpg"].fonction == "carte_produit"
+    assert imgs["certif.webp"].fonction == "non_classee"
+    principale = next(i for i in _pe().images if i.fonction == "galerie")
     assert principale.srcset.startswith("/g1-400.jpg") and principale.chargement == "normal"
-    vignette = next(i for i in _pe().images if i.categorie == "miniature_galerie")
+    vignette = next(i for i in _pe().images if i.fonction == "miniature")
     assert vignette.chargement == "differe-attribut" and vignette.alt == ""
 
 
@@ -94,3 +94,49 @@ def test_date_depuis_time_si_rien_d_autre():
     html = HTML.replace(b'"datePublished":"2024-06-07","dateModified":"2024-07-01"', b'"name":"x"')
     pe = extraire(html, URL, PROFIL)
     assert (pe.date_publication, pe.source_dates) == ("2020-01-01", "time")
+
+
+ZONES = profil_depuis_dict({
+    "nom": "fictif", "domaines": ["www.boutique-fictive.test"],
+    "selecteurs": {"contenu_principal": "main"},
+    "exclusions": [{"libelle": "Formulaire", "selecteur": "form"}],
+    "zones": [
+        {"categorie": "fonctionnalite", "libelle": "Partage", "selecteur": ".partage"},
+        {"categorie": "conversion", "libelle": "Appel à l'action", "selecteur": ".cta"},
+        {"categorie": "faq", "libelle": "FAQ", "selecteur": "#faq", "analyse_editoriale": True},
+        {"categorie": "maillage", "libelle": "Associés", "selecteur": ".associes"},
+    ],
+})
+
+HTML_ZONES = """<html><body><main><!-- DONNÉES FICTIVES -->
+<h1>Produit fictif</h1><p>Texte éditorial du produit.</p>
+<div class="partage">Résumer avec un outil</div>
+<p>Suite <span class="cta">Demander un devis</span> du texte.</p>
+<section id="faq"><h2>Question ?</h2><p>Réponse complète.</p></section>
+<aside class="associes"><a href="/autre">Autre produit</a></aside>
+<form><p class="cta">Envoyer</p></form>
+<a data-page="6a6b">Mentions</a>
+</main></body></html>""".encode()
+
+
+def test_zones_de_contenu_et_segments():
+    pe = extraire(HTML_ZONES, URL, ZONES)
+    assert pe.texte_editorial.splitlines() == ["Produit fictif", "Texte éditorial du produit.", "Suite", "du texte.",
+                                               "Mentions"]
+    seg = {(s.categorie, s.texte) for s in pe.segments}
+    assert ("fonctionnalite", "Résumer avec un outil") in seg
+    assert ("conversion", "Demander un devis") in seg
+    assert ("faq", "Question ?\nRéponse complète.") in seg
+    assert ("maillage", "Autre produit") in seg
+    assert ("exclusion", "Envoyer") in seg  # une zone imbriquée dans une exclusion reste exclue
+    assert next(s for s in pe.segments if s.categorie == "faq").analyse_editoriale
+    # rien n'est perdu : texte éditorial + segments = tout le texte de <main>
+    assert pe.nb_mots + pe.nb_mots_zones == 23
+    assert next(l for l in pe.liens if l.texte == "Autre produit").zone == "maillage"
+
+
+def test_lien_sans_href_et_nature_jamais_deduite():
+    pe = extraire(HTML_ZONES, URL, ZONES)
+    lien = next(l for l in pe.liens if l.texte == "Mentions")
+    assert lien.type_lien == "sans_href" and lien.href == "" and lien.interne is None
+    assert all(i.nature == "non_determinee" for i in _pe().images)

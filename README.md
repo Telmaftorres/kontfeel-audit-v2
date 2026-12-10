@@ -37,7 +37,9 @@ uv run pytest                    # tests (données fictives uniquement)
 | `audit controler` | rapport et grille de contrôle humain de l'extraction | non |
 | `audit verifier` | vérification croisée de l'extraction contre le HTML brut (5 statuts par champ) | non |
 | `audit comparer A B` | compare deux collectes, export CSV dans `resultats/` | non |
-| `audit sauvegarder` | archive datée de la base et des réglages | non |
+| `audit interface --collecte X` | interface locale de validation (http://127.0.0.1:8765) | non |
+| `audit sauvegarder` | archive datée de tout l'espace de travail, avec manifeste d'empreintes | non |
+| `audit restaurer --archive A --vers D` | restaure une sauvegarde dans un dossier neuf et la vérifie | non |
 | `audit collecter` | collecte le site (sitemaps ou `--urls` pour un échantillon) — **verrouillée par défaut** | oui (GET) |
 
 La collecte exige deux autorisations distinctes : `collecte_autorisee = true`

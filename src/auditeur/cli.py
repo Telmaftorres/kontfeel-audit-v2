@@ -21,7 +21,7 @@ from .espace import chemin_base, initialiser_espace, nouveau_dossier_resultats
 from .extraction import extraire_collecte
 from .importation import importer_dossier
 from .profil import charger_profil, chemin_profil
-from .sauvegarde import sauvegarder
+from .sauvegarde import restaurer, sauvegarder
 from .suivi import ProblematiqueCloturee, charger_references
 from .verification import generer_verification
 
@@ -180,9 +180,30 @@ def cmd_verifier(espace: Path, args) -> int:
     return 0
 
 
+def cmd_interface(espace: Path, args) -> int:
+    from .interface import lancer  # dépendances web chargées seulement ici
+
+    lancer(espace, args.collecte, args.port, args.auteur or "")
+    return 0
+
+
 def cmd_sauvegarder(espace: Path, args) -> int:
     print(f"Sauvegarde créée : {sauvegarder(espace)}")
     return 0
+
+
+def cmd_restaurer(espace: Path, args) -> int:
+    c = restaurer(Path(args.archive), Path(args.vers))
+    print(f"Restauration dans {args.vers} : {c.fichiers} fichiers ({c.octets / 1e6:.1f} Mo) vérifiés.")
+    for dossier, n in sorted(c.dossiers.items()):
+        print(f"  {dossier:<16} {n} fichier(s)")
+    if c.base:
+        print(f"  Base : schéma v{c.base['schema']}, intégrité {c.base['integrite']}, "
+              f"{sum(c.base['lignes'].values())} lignes au total")
+    for e in c.erreurs:
+        print(f"  ✗ {e}")
+    print("Restauration conforme." if c.ok else "Restauration NON conforme.")
+    return 0 if c.ok else 1
 
 
 def construire_parseur() -> argparse.ArgumentParser:
@@ -238,12 +259,24 @@ def construire_parseur() -> argparse.ArgumentParser:
     p.add_argument("--collecte", required=True)
     p.set_defaults(f=cmd_verifier)
 
+    p = sp.add_parser("interface", help="interface locale de validation de l'extraction (http://127.0.0.1)")
+    p.add_argument("--collecte", required=True)
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--auteur", help="nom inscrit avec chaque avis")
+    p.set_defaults(f=cmd_interface)
+
     p = sp.add_parser("comparer", help="compare deux collectes")
     p.add_argument("avant")
     p.add_argument("apres")
     p.set_defaults(f=cmd_comparer)
 
-    sp.add_parser("sauvegarder", help="archive datée de la base et des réglages").set_defaults(f=cmd_sauvegarder)
+    sp.add_parser("sauvegarder", help="archive datée de tout l'espace de travail, avec manifeste d'empreintes"
+                  ).set_defaults(f=cmd_sauvegarder)
+
+    p = sp.add_parser("restaurer", help="restaure et vérifie une sauvegarde dans un dossier neuf")
+    p.add_argument("--archive", required=True)
+    p.add_argument("--vers", required=True, help="dossier neuf ou vide (rien n'est jamais écrasé)")
+    p.set_defaults(f=cmd_restaurer)
     return ap
 
 

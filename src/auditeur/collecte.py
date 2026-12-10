@@ -150,7 +150,15 @@ class _Client:
         return r, chaine
 
 
-def _robots(client: _Client, profil: Profil, max_redirections: int) -> urllib.robotparser.RobotFileParser | None:
+Conserver = Callable[[str, bytes], None]
+
+
+def _rien(nom: str, contenu: bytes) -> None:
+    return None
+
+
+def _robots(client: _Client, profil: Profil, max_redirections: int,
+            conserver: Conserver = _rien) -> urllib.robotparser.RobotFileParser | None:
     """robots.txt : 4xx → tout autorisé ; 401/403, 5xx, erreur réseau ou redirection
     non suivie → rien autorisé (prudence : aucune page ne sera demandée)."""
     if not profil.respecter_robots:
@@ -169,12 +177,15 @@ def _robots(client: _Client, profil: Profil, max_redirections: int) -> urllib.ro
     elif r.status_code >= 400:
         rp.allow_all = True
     else:
+        conserver("robots.txt", r.content)
         rp.parse(r.text.splitlines())
     rp.modified()
     return rp
 
 
-def decouvrir_urls(client: _Client, profil: Profil, max_redirections: int) -> list[str]:
+def decouvrir_urls(client: _Client, profil: Profil, max_redirections: int,
+                   conserver: Conserver = _rien) -> list[str]:
+    """URL des sitemaps du profil ; chaque sitemap lu est conservé tel quel (traçabilité de la liste)."""
     a_lire = list(profil.sitemaps)
     vus: set[str] = set()
     urls: list[str] = []
@@ -185,6 +196,7 @@ def decouvrir_urls(client: _Client, profil: Profil, max_redirections: int) -> li
         vus.add(sm)
         r, _ = client.get_avec_redirections(sm, "sitemap", profil, max_redirections)
         r.raise_for_status()
+        conserver(f"sitemap_{len(vus):03d}" + (".xml.gz" if r.content[:2] == b"\x1f\x8b" else ".xml"), r.content)
         contenu = analyser_sitemap(r.content)
         a_lire.extend(contenu.sous_sitemaps)
         urls.extend(contenu.urls)
@@ -235,14 +247,21 @@ def collecter(
     http = client or httpx.Client(headers={"User-Agent": profil.agent}, timeout=30.0)
     bilan = BilanCollecte(collecte_id)
     c = _Client(http, profil.delai_secondes, attendre)
+    annexes = espace / "collectes" / collecte_id / "annexes"
+
+    def conserver(nom: str, contenu: bytes) -> None:
+        annexes.mkdir(parents=True, exist_ok=True)
+        with open(annexes / nom, "xb") as fichier:   # jamais d'écrasement
+            fichier.write(contenu)
+
     try:
-        robots = _robots(c, profil, max_redirections)
+        robots = _robots(c, profil, max_redirections, conserver)
         if robots is not None and robots.disallow_all:
             raise CollecteRefusee(
                 "robots.txt illisible, redirigé ou interdisant tout : aucune page n'est demandée. "
                 "Voir le journal des requêtes."
             )
-        brutes = list(urls_imposees) if urls_imposees is not None else decouvrir_urls(c, profil, max_redirections)
+        brutes = list(urls_imposees) if urls_imposees is not None else decouvrir_urls(c, profil, max_redirections, conserver)
         urls, vues = [], set()
         for u in brutes:
             n = normaliser(u)

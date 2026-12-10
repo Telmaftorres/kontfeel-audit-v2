@@ -17,3 +17,5 @@ consignées dans l'espace de travail privé, dossier `decisions/`.
 | [0007](0007-interface.md) | Interface : application web locale (FastAPI + HTMX) | adoptée |
 | [0008](0008-echantillon-et-controle.md) | Collecte d'échantillon, nature des collectes, contrôle humain de l'extraction | adoptée |
 | [0009](0009-extraction-enrichie-et-verification.md) | Extraction enrichie, journal des requêtes, vérification croisée | adoptée |
+| [0010](0010-zones-de-contenu-et-images.md) | Zones de contenu, fonction et nature des images, complétude stricte | adoptée |
+| [0011](0011-validation-et-sauvegardes.md) | Interface de validation, avis humains, sauvegarde et restauration vérifiées | adoptée |

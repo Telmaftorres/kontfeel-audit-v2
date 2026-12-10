@@ -59,7 +59,7 @@ def test_detecte_une_extraction_alteree(cx, espace, profil):
 def test_rapport_et_csv(cx, espace, profil):
     _preparer(cx, espace, profil)
     dossier = nouveau_dossier_resultats(espace, "verification")
-    rapport, grille = generer_verification(cx, espace, "collecte_a", dossier,
+    rapport, grille, observations = generer_verification(cx, espace, "collecte_a", dossier,
                                            sections=[("Section du site", "<p>Contenu propre</p>")])
     texte = rapport.read_text(encoding="utf-8")
     assert "Conforme au HTML source" in texte and "Section du site" in texte

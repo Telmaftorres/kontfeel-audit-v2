@@ -6,10 +6,10 @@ Projet, base de données et modèle, moteur de collecte verrouillé, extraction,
 exclusions, comparaison, suivi (problématiques, constats, décisions,
 transmissions), sauvegarde, contrôles de confidentialité, tests sur données fictives.
 
-## Étape 1 bis — Échantillon de réglage (outillage fait, collecte en attente d'autorisation)
+## Étape 1 bis — Échantillon de réglage (fait, validation humaine en cours)
 
-Collecte d'un échantillon d'URL, réglage du profil hors ligne, contrôle
-humain de l'extraction avec grille de validation (décision 0008).
+Collecte d'un échantillon d'URL, réglage du profil hors ligne, vérification
+croisée (décisions 0008 à 0010), interface de validation (décision 0011).
 
 ## Étape 2 — Reprise de l'existant
 

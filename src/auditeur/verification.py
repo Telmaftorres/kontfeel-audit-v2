@@ -24,6 +24,7 @@ import io
 import json
 import re
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -82,6 +83,10 @@ class ReleveSource:
     elements_personnalises: int = 0
     lignes_main: list[str] = field(default_factory=list)
     texte_page: str = ""
+    liens_sans_href: int = 0          # <a> sans href portant des attributs data-*
+    perso_main: int = 0               # éléments personnalisés (balise-avec-tiret) dans <main>
+    gabarits_main: int = 0            # <template> dans <main>
+    lignes_hors_main: list[str] = field(default_factory=list)  # texte du <body> hors main, header, footer, nav, dialog
 
 
 class _Releveur(HTMLParser):
@@ -94,6 +99,8 @@ class _Releveur(HTMLParser):
         self._script: tuple[str, list[str]] | None = None
         self._main: list[str] = []
         self._page: list[str] = []
+        self._hors: list[str] = []
+        self._libelles: list[str] = []   # aria-label / title des <a> et <button> ouverts
 
     def _dans(self, tag: str) -> bool:
         return self._ouverts.get(tag, 0) > 0
@@ -104,6 +111,10 @@ class _Releveur(HTMLParser):
             self._ouverts[tag] = self._ouverts.get(tag, 0) + 1
         if "-" in tag:
             self.r.elements_personnalises += 1
+            if self._dans("main"):
+                self.r.perso_main += 1
+        if tag in ("a", "button"):
+            self._libelles.append(a.get("aria-label") or a.get("title") or "")
         noscript = self._dans("noscript")
         if tag == "title" and self.r.titre is None and not self._dans("svg"):
             self._titre_doc = []
@@ -117,9 +128,12 @@ class _Releveur(HTMLParser):
         elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self._titre = (int(tag[1]), [])
         elif tag == "img":
-            self.r.images.append({**a, "_noscript": noscript})
+            self.r.images.append({**a, "_noscript": noscript,
+                                  "_libelle_parent": next((x for x in reversed(self._libelles) if x), "")})
         elif tag == "a" and "href" in a:
             self.r.liens.append(a["href"].strip())
+        elif tag == "a" and any(k.startswith("data-") and "astro-cid" not in k for k in a):
+            self.r.liens_sans_href += 1
         elif tag == "iframe":
             self.r.iframes.append({**a, "_noscript": noscript})
         elif tag == "video":
@@ -130,6 +144,8 @@ class _Releveur(HTMLParser):
             self.r.temps.append(a["datetime"].strip())
         elif tag == "template":
             self.r.gabarits += 1
+            if self._dans("main"):
+                self.r.gabarits_main += 1
         elif tag == "script":
             if a.get("src"):
                 self.r.scripts_externes += 1
@@ -145,6 +161,8 @@ class _Releveur(HTMLParser):
     def handle_endtag(self, tag):
         if self._ouverts.get(tag, 0) > 0:
             self._ouverts[tag] -= 1
+        if tag in ("a", "button") and self._libelles:
+            self._libelles.pop()
         if tag == "title" and self._titre_doc is not None:
             self.r.titre = _esp("".join(self._titre_doc))
             self._titre_doc = None
@@ -158,9 +176,14 @@ class _Releveur(HTMLParser):
         if tag in BLOCS_SOURCE:
             self._saut()
 
+    def _hors_principal(self) -> bool:
+        return self._dans("body") and not any(self._dans(t) for t in ("main", "header", "footer", "nav", "dialog"))
+
     def _saut(self) -> None:
         if self._dans("main"):
             self._main.append("\n")
+        elif self._hors_principal():
+            self._hors.append("\n")
 
     def handle_data(self, data):
         if self._script is not None:
@@ -176,11 +199,14 @@ class _Releveur(HTMLParser):
         self._page.append(data)
         if self._dans("main"):
             self._main.append(data)
+        elif self._hors_principal():
+            self._hors.append(data)
 
     def terminer(self) -> ReleveSource:
         self.close()
         lignes = (_esp(l) for l in "".join(self._main).split("\n"))
         self.r.lignes_main = [l for l in lignes if l]
+        self.r.lignes_hors_main = [l for l in (_esp(x) for x in "".join(self._hors).split("\n")) if l]
         self.r.texte_page = _esp(" ".join(self._page))
         return self.r
 
@@ -203,6 +229,8 @@ class Verification:
     extrait: str
     source: str
     commentaire: str = ""
+    navigateur: bool | None = None   # non vérifiable : un navigateur avec JavaScript serait-il nécessaire ?
+    bloquant: bool | None = None     # non vérifiable : empêche-t-il une collecte complète ?
 
 
 @dataclass
@@ -210,7 +238,7 @@ class ResultatPage:
     url: str
     type_page: str | None
     verifications: list[Verification] = field(default_factory=list)
-    anomalies: list[str] = field(default_factory=list)
+    observations: list[str] = field(default_factory=list)  # provisoires, jamais des anomalies confirmées
     details: dict[str, str] = field(default_factory=dict)  # fragments HTML déjà échappés
 
 
@@ -288,9 +316,11 @@ def verifier_page(cx: sqlite3.Connection, espace: Path, page: sqlite3.Row,
     def lignes(table, colonnes):
         return cx.execute(f"SELECT {colonnes} FROM {table} WHERE page_id = ? ORDER BY ordre", (pid,)).fetchall()
 
-    titres = lignes("titre", "niveau, texte, zone_exclue, contexte")
-    liens = lignes("lien", "href, url_absolue, texte, type_lien, interne, zone_exclue, contexte")
-    images = lignes("image", "src, url_absolue, alt, alt_present, srcset, chargement, categorie, contexte, zone_exclue")
+    titres = lignes("titre", "niveau, texte, zone_exclue, contexte, zone")
+    liens = lignes("lien", "href, url_absolue, texte, type_lien, interne, zone_exclue, contexte, zone")
+    images = lignes("image", "src, url_absolue, alt, alt_present, srcset, chargement, fonction, nature, contexte, "
+                             "zone_exclue, zone")
+    segments = lignes("segment", "categorie, libelle, analyse_editoriale, exclu, texte, nb_mots")
     videos = lignes("video", "balise, src, url_absolue, zone_exclue")
     carac = lignes("caracteristique", "libelle, valeur")
     ds = lignes("donnee_structuree", "types, valide")
@@ -332,37 +362,54 @@ def verifier_page(cx: sqlite3.Connection, espace: Path, page: sqlite3.Row,
     h1_src = [t for n, t in src.titres if n == 1]
     V(Verification("emplacement", "Emplacement visuel (titres, images)", "non_verifiable",
                    "contexte HTML relevé (principal, navigation, aside…)", "",
-                   "Le HTML brut donne la position dans le document, pas l'emplacement à l'écran (CSS non appliqué)."))
+                   "Position dans le document connue ; l'emplacement à l'écran demande un rendu (CSS). Utile à la "
+                   "vérification visuelle, sans effet sur la collecte.", navigateur=True, bloquant=False))
 
-    # Texte éditorial : fidélité (rien d'inventé) et complétude (ce qui manque)
+    # Texte : fidélité (rien d'inventé) et complétude (tout le texte de <main> est réparti
+    # entre le texte éditorial et les segments : zones de contenu et exclusions).
     lignes_ext = [l for l in (e["texte_editorial"] or "").split("\n") if l]
+    lignes_seg = [l for s in segments for l in s["texte"].split("\n") if l]
     corpus_src = _compact(src.texte_page)
-    inventees = [l for l in lignes_ext if _compact(l) not in corpus_src]
+    inventees = [l for l in lignes_ext + lignes_seg if _compact(l) not in corpus_src]
     if not lignes_ext:
-        V(Verification("texte_fidelite", "Texte éditorial : fidélité", "absent_source" if not src.lignes_main
+        V(Verification("texte_fidelite", "Texte extrait : fidélité", "absent_source" if not src.lignes_main
                        else "incorrect", "(vide)", f"{len(src.lignes_main)} lignes dans <main>"))
     else:
-        V(Verification("texte_fidelite", "Texte éditorial : fidélité", "incorrect" if inventees else "conforme",
-                       f"{len(lignes_ext)} lignes, {e['nb_mots']} mots",
+        V(Verification("texte_fidelite", "Texte extrait : fidélité", "incorrect" if inventees else "conforme",
+                       f"{len(lignes_ext)} lignes éditoriales, {len(lignes_seg)} lignes de zones",
                        f"{len(src.lignes_main)} lignes dans <main>",
                        f"{len(inventees)} ligne(s) introuvable(s) dans la source." if inventees
                        else "Chaque ligne extraite figure telle quelle dans le HTML source."))
-    deja = {_compact(l) for l in lignes_ext}
-    corpus_ext = _compact(" ".join(lignes_ext))
-    manquantes = [l for l in src.lignes_main if _compact(l) not in deja and _compact(l) not in corpus_ext]
-    mots_src = len(MOT.findall(" ".join(src.lignes_main)))
-    zones = json.loads(e["zones_exclues"] or "{}")
+    mots_src = Counter(m.lower() for m in MOT.findall(" ".join(src.lignes_main)))
+    mots_ext = Counter(m.lower() for m in MOT.findall(" ".join(lignes_ext + lignes_seg)))
+    perdus, ajoutes = mots_src - mots_ext, mots_ext - mots_src
+    tous_ext = {_compact(l) for l in lignes_ext + lignes_seg}
+    corpus_ext = _compact(" ".join(lignes_ext + lignes_seg))
+    manquantes = [l for l in src.lignes_main if _compact(l) not in tous_ext and _compact(l) not in corpus_ext]
+    repartition = ", ".join(f"{k} {v}" for k, v in _sommer((s["categorie"], s["nb_mots"]) for s in segments))
     if not src.lignes_main:
-        V(Verification("texte_completude", "Texte éditorial : complétude", "a_verifier",
-                       f"{e['nb_mots']} mots retenus", "(pas de <main>)",
+        V(Verification("texte_completude", "Texte : complétude", "a_verifier",
+                       f"{e['nb_mots']} mots éditoriaux", "(pas de <main>)",
                        "La source n'a pas de balise <main> : complétude non mesurable automatiquement."))
     else:
-        V(Verification("texte_completude", "Texte éditorial : complétude",
-                       "a_verifier" if manquantes else "conforme",
-                       f"{e['nb_mots']} mots retenus", f"{mots_src} mots dans <main>",
-                       (f"{len(manquantes)} ligne(s) de <main> non retenue(s) : vérifier qu'il s'agit seulement "
-                        f"des zones exclues ({', '.join(f'{k} : {v}' for k, v in zones.items() if v) or 'aucune détectée'}).")
-                       if manquantes else "Tout le texte de <main> est retenu."))
+        # Comparaison par mots, puis caractère par caractère (hors espaces) : deux éléments en ligne
+        # accolés (<a>A</a><a>B</a>) peuvent former un ou deux mots selon l'analyseur.
+        car_ext = Counter(_compact(" ".join(lignes_ext + lignes_seg)))
+        ok = (not perdus and not ajoutes) or Counter(_compact(" ".join(src.lignes_main))) == car_ext
+        if not ok and Counter(_compact(src.texte_page)) == car_ext:
+            ok = True  # profil sans contenu principal : l'extraction porte sur tout le <body>
+        V(Verification("texte_completude", "Texte : complétude (aucun mot perdu)",
+                       "conforme" if ok else "incorrect",
+                       f"{e['nb_mots']} mots éditoriaux + {e['nb_mots_zones'] or 0} mots en zones ({repartition or 'aucune'})",
+                       f"{sum(mots_src.values())} mots dans <main>",
+                       "Chaque mot de <main> est attribué au texte éditorial ou à une zone." if ok else
+                       f"{sum(perdus.values())} mot(s) de la source non retrouvé(s), {sum(ajoutes.values())} en trop "
+                       f"(ex. : {', '.join(list(perdus)[:8] or list(ajoutes)[:8])})."))
+    if src.lignes_hors_main:
+        V(Verification("texte_hors_main", "Texte hors du contenu principal", "a_verifier",
+                       "non extrait", f"{len(src.lignes_hors_main)} ligne(s)",
+                       "Texte du <body> hors <main>, en-tête, pied, navigation et fenêtres : vérifier qu'il "
+                       "ne contient pas de contenu éditorial."))
 
     # Images : nombre, ALT, chargement, srcset
     img_src = src.images
@@ -397,12 +444,25 @@ def verifier_page(cx: sqlite3.Connection, espace: Path, page: sqlite3.Row,
         V(Verification("srcset", "Images : srcset", "conforme" if ss_src == ss_ext else "incorrect",
                        str(ss_ext), str(ss_src)) if ss_src or ss_ext else
           Verification("srcset", "Images : srcset", "absent_source", "0", "0", "Aucun srcset dans la page."))
-        V(Verification("images_categories", "Images : catégories (logo, navigation, photo…)", "a_verifier",
-                       ", ".join(f"{k} {v}" for k, v in _compter(i["categorie"] for i in images)), "",
-                       "Classement selon les sélecteurs du profil : à confirmer à l'œil."))
+        V(Verification("images_fonctions", "Images : fonction (emplacement)", "a_verifier",
+                       ", ".join(f"{k} {v}" for k, v in _compter(i["fonction"] for i in images)), "",
+                       "Selon les sélecteurs du profil : règle commune à valider."))
+        a_qualifier = sum(1 for i in images if i["nature"] == "non_determinee" and not i["zone_exclue"])
+        V(Verification("images_nature", "Images : nature visuelle", "a_verifier" if a_qualifier else "conforme",
+                       f"{a_qualifier} non déterminée(s)", "",
+                       "La nature (photographie, illustration, rendu 3D, montage, pictogramme) n'est jamais déduite "
+                       "du nom ou de l'emplacement : elle se qualifie à l'œil."))
 
     # Liens
-    hrefs_ext = [l["href"] for l in liens]
+    hrefs_ext = [l["href"] for l in liens if l["type_lien"] != "sans_href"]
+    sans_href = [l for l in liens if l["type_lien"] == "sans_href"]
+    if sans_href or src.liens_sans_href:
+        V(Verification("liens_sans_href", "Liens sans href (ouverts par script)",
+                       "conforme" if len(sans_href) == src.liens_sans_href else "incorrect",
+                       f"{len(sans_href)} : " + ", ".join(_court(l["texte"], 30) for l in sans_href[:6]),
+                       str(src.liens_sans_href),
+                       "URL encodée dans un attribut data-*, ouverte par script : relevés sans être décodés. "
+                       "Invisibles pour un robot qui ne lit que les href."))
     if not src.liens:
         V(Verification("liens", "Liens (href, ordre)", "absent_source" if not hrefs_ext else "incorrect",
                        str(len(hrefs_ext)), "0"))
@@ -411,7 +471,7 @@ def verifier_page(cx: sqlite3.Connection, espace: Path, page: sqlite3.Row,
         V(Verification("liens", "Liens (href, ordre)", "conforme" if ok else "incorrect",
                        f"{len(hrefs_ext)} liens : {sum(1 for l in liens if l['interne'] == 1)} internes, "
                        f"{sum(1 for l in liens if l['interne'] == 0)} externes, "
-                       f"{sum(1 for l in liens if l['type_lien'] != 'web')} autres",
+                       f"{sum(1 for l in liens if l['type_lien'] not in ('web', 'sans_href'))} autres",
                        f"{len(src.liens)} liens"))
         sans_texte = [l for l in liens if not _esp(l["texte"]) and l["type_lien"] == "web"]
         V(Verification("liens_ancres", "Liens : textes d'ancre", "a_verifier" if sans_texte else "conforme",
@@ -432,11 +492,23 @@ def verifier_page(cx: sqlite3.Connection, espace: Path, page: sqlite3.Row,
                        " | ".join(vid_ext) or "0", " | ".join(vid_src) or "0"))
 
     # Contenu dynamique
+    indices = []
+    if src.gabarits_main:
+        indices.append(f"{src.gabarits_main} <template> dans <main>")
+    if src.perso_main:
+        indices.append(f"{src.perso_main} composant(s) personnalisé(s) dans <main>")
+    if sum(mots_src.values()) < 50:
+        indices.append("moins de 50 mots dans <main>")
     V(Verification("dynamique", "Contenus dynamiques (JavaScript)", "non_verifiable",
                    "HTML brut uniquement",
                    f"{src.scripts_externes} scripts externes, {src.gabarits} <template>, "
                    f"{src.elements_personnalises} éléments personnalisés",
-                   "Aucun JavaScript n'est exécuté : tout contenu ajouté après chargement est non vérifié."))
+                   ("Indices de contenu injecté par script : " + " ; ".join(indices) + ". Un rendu par navigateur "
+                    "est nécessaire avant de conclure.") if indices else
+                   "Aucun indice de contenu injecté : le texte, les titres, les liens et les images sont dans le "
+                   "HTML serveur ; les scripts ne gèrent que l'interactivité (menus, formulaires, visionneuses, "
+                   "mesure d'audience). Peut rester non vérifié.",
+                   navigateur=bool(indices), bloquant=bool(indices)))
 
     # Fil d'Ariane
     fil = json.loads(e["fil_ariane"] or "[]")
@@ -514,58 +586,103 @@ def verifier_page(cx: sqlite3.Connection, espace: Path, page: sqlite3.Row,
     V(Verification("type_page", "Type de page", "a_verifier", res.type_page or "(non classé)", "",
                    "Déduit des règles du profil : à confirmer."))
 
-    # Anomalies éventuelles du site (observations factuelles, sans jugement)
+    # Observations provisoires (factuelles, à qualifier : jamais des anomalies confirmées)
+    O = res.observations.append
     if len(h1_src) != 1:
-        res.anomalies.append(f"{len(h1_src)} titre(s) H1 dans la source.")
+        O(f"{len(h1_src)} titre(s) H1 dans la source.")
     precedent = 0
     for n, t in src.titres:
         if precedent and n > precedent + 1:
-            res.anomalies.append(f"Saut de niveau de titre : H{precedent} → H{n} (« {_court(t, 60)} »).")
+            O(f"Saut de niveau de titre H{precedent} → H{n} (« {_court(t, 60)} ») : à qualifier, "
+              "pas forcément une anomalie.")
         precedent = n
     edito = [i for i in images if not i["zone_exclue"]]
     sans_alt = [i for i in edito if not i["alt_present"]]
     if sans_alt:
-        res.anomalies.append(f"{len(sans_alt)} image(s) sans attribut ALT.")
-    alt_vide = [i for i in edito if i["alt_present"] and not (i["alt"] or "").strip()
-                and i["categorie"] not in ("decoratif", "navigation")]
+        O(f"{len(sans_alt)} image(s) sans attribut ALT.")
+    alt_vide = [(k, i) for k, i in enumerate(images) if not i["zone_exclue"] and i["alt_present"]
+                and not (i["alt"] or "").strip() and i["fonction"] not in ("decoration", "navigation")]
     if alt_vide:
-        cats = ", ".join(f"{k} {v}" for k, v in _compter(i["categorie"] for i in alt_vide))
-        res.anomalies.append(f"{len(alt_vide)} image(s) non décorative(s) avec ALT vide ({cats}).")
+        meme_ordre = len(images) == len(ref)
+        avec_libelle = sum(1 for k, _ in alt_vide if meme_ordre and ref[k].get("_libelle_parent"))
+        sans_src = sum(1 for _, i in alt_vide if not i["src"])
+        fonctions = ", ".join(f"{k} {v}" for k, v in _compter(i["fonction"] for _, i in alt_vide))
+        details = []
+        if avec_libelle:
+            details.append(f"{avec_libelle} dans un lien ou bouton déjà libellé (ALT vide possiblement volontaire)")
+        if sans_src:
+            details.append(f"{sans_src} sans source (remplie par script, ex. visionneuse)")
+        O(f"{len(alt_vide)} image(s) avec ALT vide ({fonctions})" + (" : " + " ; ".join(details) if details else "")
+          + ". À qualifier : un ALT vide n'est pas automatiquement une anomalie.")
     if not src.metas.get("description"):
-        res.anomalies.append("Méta-description absente.")
+        O("Méta-description absente.")
     if not src.canonical:
-        res.anomalies.append("URL canonique absente.")
+        O("URL canonique absente.")
     if len(src.jsonld) != valides:
-        res.anomalies.append(f"{len(src.jsonld) - valides} bloc(s) JSON-LD invalide(s).")
+        O(f"{len(src.jsonld) - valides} bloc(s) JSON-LD invalide(s).")
     if e["canonical"] and e["canonical"] != (page["url_finale"] or page["url"]):
-        res.anomalies.append(f"Canonique différente de l'URL de la page : {e['canonical']}.")
+        O(f"Canonique différente de l'URL de la page : {e['canonical']}.")
+    if fil and fil_ld and [_compact(x) for x in fil] != [_compact(x) for x in fil_ld]:
+        O(f"Fil d'Ariane visible (« {' › '.join(fil)} ») différent des données structurées "
+          f"(« {' › '.join(fil_ld)} »).")
+    elif fil and not fil_ld:
+        O("Fil d'Ariane visible sans équivalent dans les données structurées.")
 
     # Détails à déplier dans le rapport
     h = html.escape
     res.details["Titres"] = "<ol>" + "".join(
         f"<li>H{t['niveau']} <span class=ctx>{h(t['contexte'])}</span> {h(t['texte'])}"
         f"{' <span class=exclu>(zone exclue)</span>' if t['zone_exclue'] else ''}</li>" for t in titres) + "</ol>"
-    res.details["Images"] = "<table class=fine><tr><th>Fichier</th><th>ALT</th><th>Catégorie</th><th>Chargement</th>"\
+    res.details["Images"] = "<table class=fine><tr><th>Fichier</th><th>ALT</th><th>Fonction</th><th>Chargement</th>"\
         "<th>Contexte</th></tr>" + "".join(
         f"<tr{' class=exclu' if i['zone_exclue'] else ''}><td><a href='{h(i['url_absolue'] or '')}' target=_blank "
         f"rel=noopener>{h((i['src'] or '').rsplit('/', 1)[-1][:60])}</a></td>"
         f"<td>{h(i['alt']) if i['alt_present'] and (i['alt'] or '').strip() else '<em>' + _alt_etat(bool(i['alt_present']), i['alt']) + '</em>'}</td>"
-        f"<td>{h(i['categorie'])}</td><td>{h(i['chargement'])}{' + srcset' if i['srcset'] else ''}</td>"
-        f"<td>{h(i['contexte'])}{' · ' + h(i['zone_exclue']) if i['zone_exclue'] else ''}</td></tr>" for i in images) + "</table>"
+        f"<td>{h(i['fonction'])}</td><td>{h(i['chargement'])}{' + srcset' if i['srcset'] else ''}</td>"
+        f"<td>{h(i['contexte'])}{' · ' + h(i['zone'] or '') if i['zone'] else ''}"
+        f"{' · ' + h(i['zone_exclue']) if i['zone_exclue'] else ''}</td></tr>" for i in images) + "</table>"
     res.details["Liens"] = "<table class=fine><tr><th>Ancre</th><th>Destination</th><th>Type</th><th>Contexte</th></tr>" + "".join(
         f"<tr{' class=exclu' if l['zone_exclue'] else ''}><td>{h(_court(l['texte'], 80)) or '<em>sans texte</em>'}</td>"
         f"<td>{h(l['href'])}</td><td>{'interne' if l['interne'] == 1 else 'externe' if l['interne'] == 0 else h(l['type_lien'])}</td>"
-        f"<td>{h(l['contexte'])}</td></tr>" for l in liens) + "</table>"
+        f"<td>{h(l['contexte'])}{' · ' + h(l['zone']) if l['zone'] else ''}</td></tr>" for l in liens) + "</table>"
     if blocs:
         res.details["Cartes et blocs"] = "<ul>" + "".join(
             f"<li><b>{h(b['type'])}</b> — " + " · ".join(f"{h(k)} : {h(_court(v, 120))}" for k, v in json.loads(b['champs']).items())
             + "</li>" for b in blocs) + "</ul>"
     res.details["Texte éditorial retenu"] = f"<pre>{h(e['texte_editorial'] or '')}</pre>"
+    for s in segments:
+        cle = f"Zone « {s['libelle']} » ({s['categorie']}{', exclue' if s['exclu'] else ''}" \
+              f"{', analysable' if s['analyse_editoriale'] else ''})"
+        res.details[cle] = res.details.get(cle, "") + f"<pre>{h(s['texte'])}</pre>"
+    if src.lignes_hors_main:
+        res.details["Texte hors du contenu principal"] = "<pre>" + h("\n".join(src.lignes_hors_main)) + "</pre>"
     if manquantes:
-        res.details["Lignes de <main> non retenues (zones exclues ?)"] = "<pre>" + h("\n".join(manquantes)) + "</pre>"
+        res.details["Lignes de <main> non retrouvées telles quelles"] = "<pre>" + h("\n".join(manquantes)) + "</pre>"
     if inventees:
         res.details["Lignes extraites introuvables dans la source"] = "<pre>" + h("\n".join(inventees)) + "</pre>"
     return res
+
+
+def _sommer(paires) -> list[tuple[str, int]]:
+    c: dict[str, int] = {}
+    for k, n in paires:
+        c[k] = c.get(k, 0) + n
+    return sorted(c.items(), key=lambda kv: -kv[1])
+
+
+def textes_repetes(cx: sqlite3.Connection, collecte_id: str, min_pages: int = 3, min_mots: int = 8) -> list[dict]:
+    """Lignes du texte éditorial présentes à l'identique sur plusieurs pages :
+    indice d'encadré générique (commercial, réassurance…) resté dans le corpus."""
+    pages: dict[str, set[str]] = {}
+    for r in cx.execute("SELECT p.url, e.texte_editorial FROM page p JOIN page_extraite e ON e.page_id = p.id "
+                        "WHERE p.collecte_id = ?", (collecte_id,)):
+        pages[r["url"]] = {l for l in (r["texte_editorial"] or "").split("\n") if len(MOT.findall(l)) >= min_mots}
+    vues: dict[str, list[str]] = {}
+    for url, lignes in pages.items():
+        for l in lignes:
+            vues.setdefault(l, []).append(url)
+    return sorted(({"ligne": l, "pages": u} for l, u in vues.items() if len(u) >= min_pages),
+                  key=lambda x: -len(x["pages"]))
 
 
 def _compter(valeurs) -> list[tuple[str, int]]:
@@ -610,7 +727,7 @@ def _pastille(statut: str) -> str:
 
 
 def rendre_rapport(titre: str, introduction: str, resultats: list[ResultatPage],
-                   sections: list[tuple[str, str]] = ()) -> str:
+                   sections: list[tuple[str, str]] = (), repetitions: list[dict] | None = None) -> str:
     """Rapport HTML autonome. `sections` : (titre, fragment HTML déjà échappé) ajoutées
     après la synthèse, par exemple une comparaison propre au site audité."""
     h = html.escape
@@ -624,11 +741,21 @@ def rendre_rapport(titre: str, introduction: str, resultats: list[ResultatPage],
         return f"<ul class=serre>{''.join(items)}</ul>" if items else f"<p class=note>{vide}</p>"
 
     moteur = liste(lambda v: v.statut == "incorrect", "Aucune erreur détectée par la vérification croisée.")
-    anomalies = "".join(
-        f"<li><a href='#p{i}'>{h(r.url)}</a><ul>{''.join(f'<li>{h(a)}</li>' for a in r.anomalies)}</ul></li>"
-        for i, r in enumerate(resultats) if r.anomalies)
-    humain = liste(lambda v: v.statut == "a_verifier" and v.champ not in ("type_page", "images_categories"),
-                   "Rien de particulier.")
+    observations = "".join(
+        f"<li><a href='#p{i}'>{h(r.url)}</a><ul>{''.join(f'<li>{h(a)}</li>' for a in r.observations)}</ul></li>"
+        for i, r in enumerate(resultats) if r.observations)
+    humain = liste(lambda v: v.statut == "a_verifier" and v.champ not in ("type_page", "images_fonctions",
+                                                                         "images_nature"), "Rien de particulier.")
+    nv = [(r, v) for r in resultats for v in r.verifications if v.statut == "non_verifiable"]
+    groupes_nv: dict[tuple, list] = {}
+    for r, v in nv:
+        groupes_nv.setdefault((v.libelle, v.navigateur, v.bloquant, v.commentaire), []).append(r.url)
+    non_verif = "<table class=fine><tr><th>Contrôle</th><th>Pages</th><th>Navigateur JavaScript nécessaire</th>" \
+                "<th>Bloque la collecte complète</th><th>Explication</th></tr>" + "".join(
+        f"<tr><td>{h(lib)}</td><td>{len(urls)}</td><td>{'oui' if nav else 'non'}</td>"
+        f"<td>{'<b>oui</b>' if bloq else 'non'}</td><td class=note>{h(com)}</td></tr>"
+        for (lib, nav, bloq, com), urls in groupes_nv.items()) + "</table>"
+    repetes = "".join(f"<li>{len(x['pages'])} pages : « {h(_court(x['ligne'], 200))} »</li>" for x in (repetitions or []))
     pages = []
     for i, r in enumerate(resultats):
         lignes = "".join(
@@ -650,12 +777,17 @@ def rendre_rapport(titre: str, introduction: str, resultats: list[ResultatPage],
         "moteur d'extraction. Aucune requête n'est envoyée au site ; les liens de ce rapport ne s'ouvrent que si "
         "vous cliquez dessus.</p></section>"
         f"<section><h2>Erreurs du moteur d'extraction</h2>{moteur}</section>"
-        f"<section><h2>Anomalies éventuelles du site</h2><p class=note>Observations factuelles relevées dans le "
-        f"HTML source, à apprécier : ce ne sont pas des constats d'audit.</p>"
-        f"{'<ul class=serre>' + anomalies + '</ul>' if anomalies else '<p class=note>Aucune.</p>'}</section>"
+        f"<section><h2>Contrôles non vérifiables : ce qui demande un navigateur</h2>{non_verif}</section>"
+        f"<section><h2>Observations provisoires</h2><p class=note>Relevés factuels du HTML source, à qualifier : "
+        f"ni anomalies confirmées, ni constats d'audit. Un ALT vide ou un saut de niveau de titre peut être "
+        f"volontaire.</p>"
+        f"{'<ul class=serre>' + observations + '</ul>' if observations else '<p class=note>Aucune.</p>'}</section>"
+        f"<section><h2>Texte répété sur plusieurs pages</h2><p class=note>Lignes identiques dans le texte "
+        f"éditorial d'au moins trois pages : encadré générique à isoler ?</p>"
+        f"{'<ul class=serre>' + repetes + '</ul>' if repetes else '<p class=note>Aucune.</p>'}</section>"
         f"{extra}"
         f"<section><h2>Éléments à vérifier par un humain</h2><p class=note>En plus, pour chaque page : type de page, "
-        f"catégories d'images, emplacement visuel et contenus dynamiques (non vérifiables sans navigateur).</p>"
+        f"fonction et nature des images (règles communes, à valider dans l'interface de validation).</p>"
         f"{humain}</section>"
         f"<h2 style='margin:28px 0 12px'>Détail par page</h2>{''.join(pages)}</main></body></html>"
     )
@@ -664,10 +796,13 @@ def rendre_rapport(titre: str, introduction: str, resultats: list[ResultatPage],
 def exporter_csv(resultats: list[ResultatPage]) -> str:
     tampon = io.StringIO()
     w = csv.writer(tampon, delimiter=";", lineterminator="\r\n")
-    w.writerow(["url", "champ", "statut", "valeur_extraite", "html_source", "remarque", "avis_humain"])
+    w.writerow(["url", "champ", "statut", "valeur_extraite", "html_source", "remarque",
+                "navigateur_necessaire", "bloquant", "avis_humain"])
+    oui_non = {True: "oui", False: "non", None: ""}
     for r in resultats:
         for v in r.verifications:
-            w.writerow([r.url, v.libelle, STATUTS[v.statut], v.extrait, v.source, v.commentaire, ""])
+            w.writerow([r.url, v.libelle, STATUTS[v.statut], v.extrait, v.source, v.commentaire,
+                        oui_non[v.navigateur], oui_non[v.bloquant], ""])
     return tampon.getvalue()
 
 
@@ -678,6 +813,18 @@ def generer_verification(cx: sqlite3.Connection, espace: Path, collecte_id: str,
              "contre le HTML source, champ par champ.")
     return [
         ecrire_nouveau_fichier(dossier / "rapport_verification.html",
-                               rendre_rapport("Vérification de l'extraction", intro, resultats, sections)),
+                               rendre_rapport("Vérification de l'extraction", intro, resultats, sections,
+                                              textes_repetes(cx, collecte_id))),
         ecrire_nouveau_fichier(dossier / "verification.csv", exporter_csv(resultats), "utf-8-sig"),
+        ecrire_nouveau_fichier(dossier / "observations_provisoires.csv", exporter_observations(resultats), "utf-8-sig"),
     ]
+
+
+def exporter_observations(resultats: list[ResultatPage]) -> str:
+    tampon = io.StringIO()
+    w = csv.writer(tampon, delimiter=";", lineterminator="\r\n")
+    w.writerow(["url", "observation_provisoire", "qualification_humaine", "commentaire"])
+    for r in resultats:
+        for o in r.observations:
+            w.writerow([r.url, o, "", ""])
+    return tampon.getvalue()

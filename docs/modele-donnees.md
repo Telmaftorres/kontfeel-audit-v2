@@ -19,10 +19,11 @@ Chaque collecte réseau a aussi son journal des requêtes :
 | Table | Contenu |
 |---|---|
 | `page_extraite` | type de page, langue, titre, méta-description, robots, canonical, Open Graph (toutes les balises `og:`), premier H1 éditorial et nombre de H1, fil d'Ariane, texte éditorial, nombre de mots, zones exclues trouvées, dates de publication et de modification avec leur source |
-| `titre` | H1 à H6 dans l'ordre du document, avec leur contexte (principal, navigation, aside, dialogue, en-tête, pied) |
-| `lien` | href, URL absolue, texte, type (web, ancre, mailto, tel…), interne ou externe, rel, contexte |
-| `image` | src (y compris chargement différé), URL absolue, alt, **présence** de l'attribut alt (absent ≠ vide), title, dimensions, srcset, mode de chargement, catégorie, contexte |
+| `titre` | H1 à H6 dans l'ordre du document, avec leur contexte (principal, navigation, aside, dialogue, en-tête, pied) et leur zone de contenu |
+| `lien` | href, URL absolue, texte, type (web, ancre, mailto, tel, sans_href…), interne ou externe, rel, contexte, zone de contenu |
+| `image` | src (y compris chargement différé), URL absolue, alt, **présence** de l'attribut alt (absent ≠ vide), title, dimensions, srcset, mode de chargement, **fonction** (emplacement), **nature** visuelle (`non_determinee` tant qu'un humain ne l'a pas qualifiée), contexte, zone de contenu |
 | `bloc` | blocs répétés définis par le profil (ex. cartes produits) : type et champs relevés (JSON) |
+| `segment` | texte des zones de contenu et des exclusions, tenu à part du texte éditorial : catégorie, libellé, exploitable ou non par l'analyse éditoriale, exclu ou non, texte, nombre de mots. Texte éditorial + segments = tout le contenu principal |
 | `video` | balise `video` ou iframe d'une plateforme vidéo |
 | `caracteristique` | libellé / valeur des caractéristiques techniques, valeur restituée sans modification (règle du profil : tableau, liste de définitions ou puces « Libellé : valeur ») |
 | `donnee_structuree` | JSON-LD brut, types déclarés, validité |
@@ -41,3 +42,4 @@ libellé de l'exclusion qui le contient.
 | `decision` | anomalie ou constat, valeur, commentaire, auteur, date | **ajout seul** : ni modification ni suppression (verrou en base) ; la plus récente fait foi |
 | `transmission` | référence, problématique, fichier, destinataire, date, SHA-256 | **immuable** (verrou en base) |
 | `point_suivi` | points mis de côté pour plus tard | clé stable, rechargeable sans doublon |
+| `validation` | avis humains sur une collecte : type de cible (contrôle, zone, fonction ou nature d'image, observation, règle), cible, valeur, commentaire, auteur, date | **ajout seul** (verrou en base) ; le plus récent fait foi |

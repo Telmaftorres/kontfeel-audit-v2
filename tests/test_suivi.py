@@ -57,7 +57,7 @@ def test_migrations_idempotentes(espace):
     v = version_schema(cx)
     cx.close()
     cx = connecter(chemin_base(espace))
-    assert version_schema(cx) == v == 4
+    assert version_schema(cx) == v == 5
     cx.close()
 
 
@@ -130,3 +130,37 @@ def test_sauvegarde(cx, espace, releve):
 
     with zipfile.ZipFile(archive) as z:
         assert "base/audit.sqlite" in z.namelist()
+
+
+def test_sauvegarde_complete_et_restauration(cx, espace, releve, tmp_path):
+    import zipfile
+
+    import pytest
+
+    from auditeur.sauvegarde import restaurer
+
+    charger_references(cx, releve)
+    (espace / "outils").mkdir()
+    (espace / "outils" / "script.py").write_text("print('fictif')", encoding="utf-8")
+    (espace / "collectes" / "c1" / "html").mkdir(parents=True)
+    (espace / "collectes" / "c1" / "html" / "p.html.gz").write_bytes(b"\x1f\x8bfictif")
+    (espace / "resultats" / "r.csv").write_text("a;b", encoding="utf-8")
+    archive = sauvegarder(espace)
+    with zipfile.ZipFile(archive) as z:
+        noms = set(z.namelist())
+    assert {"outils/script.py", "collectes/c1/html/p.html.gz", "resultats/r.csv", "MANIFESTE.json"} <= noms
+    assert not any(n.startswith("sauvegardes/") for n in noms)
+
+    c = restaurer(archive, tmp_path / "restauration")
+    assert c.ok, c.erreurs
+    assert c.base["integrite"] == "ok" and c.base["lignes"]["probleme"] > 0
+    assert (tmp_path / "restauration" / "outils" / "script.py").read_text(encoding="utf-8") == "print('fictif')"
+    with pytest.raises(FileExistsError):  # jamais d'écrasement
+        restaurer(archive, tmp_path / "restauration")
+
+    # une archive altérée est détectée
+    alteree = tmp_path / "alteree.zip"
+    with zipfile.ZipFile(archive) as src, zipfile.ZipFile(alteree, "w") as dst:
+        for n in src.namelist():
+            dst.writestr(n, b"modifie" if n == "outils/script.py" else src.read(n))
+    assert any("Empreinte" in e for e in restaurer(alteree, tmp_path / "r2").erreurs)

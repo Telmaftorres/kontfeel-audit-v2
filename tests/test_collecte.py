@@ -72,6 +72,9 @@ def test_collecte_complete(cx, espace, profil):
 
     ligne = cx.execute("SELECT * FROM page WHERE url_normalisee LIKE '%presentoir-fictif'").fetchone()
     assert lire_brut(espace, ligne["fichier_brut"]) == PRODUIT  # HTML brut conservé à l'identique
+    annexes = espace / "collectes" / "fictive-1" / "annexes"
+    assert (annexes / "robots.txt").is_file()            # robots.txt et sitemaps lus conservés tels quels
+    assert sorted(p.name for p in annexes.iterdir() if p.name.startswith("sitemap_"))
     assert ligne["statut_http"] == 200
     absent = cx.execute("SELECT statut_http FROM page WHERE url LIKE '%/blog/absent'").fetchone()
     assert absent["statut_http"] == 404

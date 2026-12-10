@@ -31,7 +31,28 @@ class TypePage:
 
 
 @dataclass(frozen=True)
+class Zone:
+    """Partie de page isolée du texte éditorial principal, sans être exclue :
+    son texte est conservé à part (table segment), avec sa catégorie
+    (ex. fonctionnalite, conversion, commercial_generique, complementaire,
+    maillage, faq). analyse_editoriale : le texte reste exploitable par
+    l'analyse éditoriale (ex. FAQ, encadré informatif)."""
+    categorie: str
+    libelle: str
+    selecteur: str
+    analyse_editoriale: bool = False
+
+
+# Fonctions (emplacements) d'image reconnues. La nature visuelle (photographie,
+# illustration…) n'est jamais déduite par l'extraction : elle est qualifiée par un humain.
+FONCTIONS_IMAGE = ("bandeau", "galerie", "miniature", "carte_produit", "carte_realisation",
+                   "illustration_article", "navigation", "logo", "decoration")
+NATURES_IMAGE = ("photographie", "illustration", "rendu_3d", "montage", "pictogramme", "non_determinee")
+
+
+@dataclass(frozen=True)
 class CategorieImage:
+    """Règle de fonction d'image : l'image ou un de ses ancêtres correspond au sélecteur."""
     nom: str
     selecteur: str
 
@@ -70,7 +91,8 @@ class Profil:
     caracteristiques: RegleCaracteristiques | None = None
     exclusions: tuple[Exclusion, ...] = ()
     types_page: tuple[TypePage, ...] = ()
-    categories_images: tuple[CategorieImage, ...] = ()
+    fonctions_images: tuple[CategorieImage, ...] = ()
+    zones: tuple[Zone, ...] = ()
     blocs: tuple[RegleBloc, ...] = ()
     motif_probleme: re.Pattern[str] | None = None
     motif_constat: re.Pattern[str] | None = None
@@ -93,6 +115,9 @@ class Profil:
     def avertissements(self) -> list[str]:
         """Réglages manquants qui faussent l'analyse sans l'empêcher."""
         alertes = []
+        for f in self.fonctions_images:
+            if f.nom not in FONCTIONS_IMAGE:
+                alertes.append(f"Fonction d'image « {f.nom} » hors liste ({', '.join(FONCTIONS_IMAGE)}).")
         for ex in self.exclusions:
             if not ex.selecteur:
                 alertes.append(f"Exclusion « {ex.libelle} » sans sélecteur : son contenu sera compté comme éditorial.")
@@ -163,8 +188,14 @@ def profil_depuis_dict(d: dict) -> Profil:
             )
             for t in d.get("types_page", [])
         ),
-        categories_images=tuple(
-            CategorieImage(nom=c["nom"], selecteur=c["selecteur"]) for c in d.get("categories_images", [])
+        fonctions_images=tuple(
+            CategorieImage(nom=c["nom"], selecteur=c["selecteur"])
+            for c in d.get("fonctions_images", d.get("categories_images", []))
+        ),
+        zones=tuple(
+            Zone(categorie=z["categorie"], libelle=z.get("libelle", z["categorie"]), selecteur=z["selecteur"],
+                 analyse_editoriale=bool(z.get("analyse_editoriale", False)))
+            for z in d.get("zones", []) if z.get("selecteur")
         ),
         blocs=tuple(
             RegleBloc(type=b["type"], selecteur=b["selecteur"], champs=tuple(b.get("champs", {}).items()))

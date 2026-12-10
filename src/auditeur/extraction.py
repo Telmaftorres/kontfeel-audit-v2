@@ -24,7 +24,7 @@ from .profil import Profil
 from .stockage import lire_brut
 from .urls import absolue, chemin, hote, type_lien
 
-VERSION_EXTRACTION = "2"
+VERSION_EXTRACTION = "3"
 
 TITRES = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 HOTES_VIDEO = ("youtube.com", "youtube-nocookie.com", "youtu.be", "vimeo.com", "dailymotion.com")
@@ -42,6 +42,7 @@ class Titre:
     texte: str
     zone_exclue: str | None
     contexte: str = "autre"
+    zone: str | None = None
 
 
 @dataclass
@@ -54,6 +55,7 @@ class Lien:
     rel: str | None
     zone_exclue: str | None
     contexte: str = "autre"
+    zone: str | None = None
 
 
 @dataclass
@@ -68,8 +70,21 @@ class Image:
     zone_exclue: str | None
     srcset: str | None = None
     chargement: str = "normal"
-    categorie: str = "non_classee"
+    fonction: str = "non_classee"
     contexte: str = "autre"
+    zone: str | None = None
+    nature: str = "non_determinee"  # jamais déduite : qualifiée par un humain
+
+
+@dataclass
+class Segment:
+    """Texte d'une zone de contenu ou d'une exclusion, tenu à part du texte éditorial."""
+    categorie: str
+    libelle: str
+    analyse_editoriale: bool
+    exclu: bool
+    texte: str
+    nb_mots: int = 0
 
 
 @dataclass
@@ -130,6 +145,8 @@ class PageExtraite:
     date_modification: str | None = None
     source_dates: str | None = None
     blocs: list[Bloc] = field(default_factory=list)
+    segments: list[Segment] = field(default_factory=list)
+    nb_mots_zones: int = 0
 
 
 # ───────────── outils ─────────────
@@ -162,11 +179,9 @@ def _categorie_heuristique(src: str | None, alt: str | None, classes: str, ctx: 
     if "logo" in texte:
         return "logo"
     if (src or "").lower().endswith(".svg") or (src or "").startswith("data:"):
-        return "decoratif"
+        return "decoration"
     if ctx in ("navigation", "entete"):
         return "navigation"
-    if ctx == "pied":
-        return "pied_de_page"
     return "non_classee"
 
 
@@ -293,20 +308,38 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
             courant = courant.parent
         return None
 
-    # Catégories d'images du profil : l'image elle-même ou un ancêtre doit correspondre.
-    categories: dict[int, str] = {}
-    for cat in profil.categories_images:
-        for n in arbre.css(cat.selecteur):
-            categories.setdefault(n.mem_id, cat.nom)
+    # Zones de contenu (isolées du texte éditorial, conservées à part) et exclusions.
+    marqueurs: dict[int, tuple[str, str, bool, bool]] = {}
+    for z in profil.zones:
+        for n in arbre.css(z.selecteur):
+            marqueurs.setdefault(n.mem_id, (z.categorie, z.libelle, z.analyse_editoriale, False))
+    for ex in profil.exclusions:
+        if ex.selecteur:
+            for n in arbre.css(ex.selecteur):
+                marqueurs[n.mem_id] = ("exclusion", ex.libelle, False, True)
 
-    def categorie(n: LexborNode) -> str | None:
+    def le_plus_proche(n: LexborNode, table: dict):
         courant = n
         while courant is not None:
-            nom = categories.get(courant.mem_id)
-            if nom:
-                return nom
+            v = table.get(courant.mem_id)
+            if v is not None:
+                return v
             courant = courant.parent
         return None
+
+    zones_contenu = {k: v[0] for k, v in marqueurs.items() if not v[3]}
+
+    def zone_de(n: LexborNode) -> str | None:
+        return le_plus_proche(n, zones_contenu)
+
+    # Fonctions d'images du profil : l'image elle-même ou un ancêtre doit correspondre.
+    fonctions: dict[int, str] = {}
+    for regle_img in profil.fonctions_images:
+        for n in arbre.css(regle_img.selecteur):
+            fonctions.setdefault(n.mem_id, regle_img.nom)
+
+    def fonction(n: LexborNode) -> str | None:
+        return le_plus_proche(n, fonctions)
 
     # En-tête
     if arbre.root is not None:
@@ -333,7 +366,7 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
     for n in arbre.root.traverse() if arbre.root is not None else []:
         tag = n.tag
         if tag in TITRES:
-            pe.titres.append(Titre(TITRES[tag], _texte(n), zone(n), contexte_de(n)))
+            pe.titres.append(Titre(TITRES[tag], _texte(n), zone(n), contexte_de(n), zone_de(n)))
         elif tag == "a" and "href" in n.attributes:
             href = _attr(n, "href") or ""
             tl = type_lien(href)
@@ -345,7 +378,13 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
             pe.liens.append(Lien(
                 href=href, url_absolue=abs_, texte=texte, type_lien=tl,
                 interne=profil.est_interne(hote(abs_)) if abs_ else None,
-                rel=_vide_a_none(_attr(n, "rel")), zone_exclue=zone(n), contexte=contexte_de(n),
+                rel=_vide_a_none(_attr(n, "rel")), zone_exclue=zone(n), contexte=contexte_de(n), zone=zone_de(n),
+            ))
+        elif tag == "a" and any(k.startswith("data-") and "astro-cid" not in k for k in n.attributes):
+            # Lien sans href (URL encodée, ouverte par script) : relevé, sans décodage.
+            pe.liens.append(Lien(
+                href="", url_absolue=None, texte=_texte(n) or _attr(n, "aria-label") or "", type_lien="sans_href",
+                interne=None, rel=None, zone_exclue=zone(n), contexte=contexte_de(n), zone=zone_de(n),
             ))
         elif tag == "img":
             src = _attr(n, "src")
@@ -374,8 +413,9 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
                 zone_exclue=zone(n),
                 srcset=_vide_a_none(srcset),
                 chargement=chargement,
-                categorie=categorie(n) or _categorie_heuristique(src, alt, _attr(n, "class") or "", ctx),
+                fonction=fonction(n) or _categorie_heuristique(src, alt, _attr(n, "class") or "", ctx),
                 contexte=ctx,
+                zone=zone_de(n),
             ))
         elif tag == "video":
             src = _attr(n, "src")
@@ -487,26 +527,46 @@ def extraire(contenu: bytes, url: str, profil: Profil) -> PageExtraite:
         racines = arbre.css(profil.contenu_principal)
     else:
         racines = [arbre.body] if arbre.body is not None else []
-    morceaux = [_texte_editorial(r, exclus, set(profil.zones_techniques)) for r in racines]
+    morceaux = []
+    for r in racines:
+        texte, segments = _decouper_texte(r, marqueurs, set(profil.zones_techniques))
+        morceaux.append(texte)
+        pe.segments.extend(segments)
     pe.texte_editorial = "\n".join(m for m in morceaux if m)
     pe.nb_mots = len(MOT.findall(pe.texte_editorial))
+    pe.nb_mots_zones = sum(s.nb_mots for s in pe.segments)
     return pe
 
 
-def _texte_editorial(racine: LexborNode, exclus: dict[int, str], techniques: set[str]) -> str:
-    """Texte de la zone, sans les zones exclues ni techniques ; un bloc par ligne."""
-    morceaux: list[str] = []
-    pile: list[LexborNode | str] = [racine]
+def _lignes(morceaux: list[str]) -> str:
+    lignes = (_espaces(l) for l in "".join(morceaux).split("\n"))
+    return "\n".join(l for l in lignes if l)
+
+
+def _decouper_texte(racine: LexborNode, marqueurs: dict[int, tuple[str, str, bool, bool]],
+                    techniques: set[str]) -> tuple[str, list[Segment]]:
+    """Répartit le texte de la racine entre le texte éditorial et les segments
+    (zones de contenu, exclusions), un bloc par ligne. Rien n'est perdu :
+    texte éditorial + segments = tout le texte hors zones techniques.
+    Une zone imbriquée dans une exclusion reste exclue."""
+    tampons: list[list[str]] = [[]]           # 0 : texte éditorial
+    infos: list[tuple[str, str, bool, bool] | None] = [None]
+    pile: list[tuple[LexborNode | str, int]] = [(racine, 0)]
     while pile:
-        n = pile.pop()
+        n, idx = pile.pop()
         if isinstance(n, str):
-            morceaux.append(n)
+            tampons[idx].append(n)
             continue
-        if n.mem_id in exclus:
-            continue
+        m = marqueurs.get(n.mem_id)
+        courant = infos[idx]
+        if m is not None and not (courant is not None and courant[3] and not m[3]):
+            tampons[idx].append("\n")
+            infos.append(m)
+            tampons.append([])
+            idx = len(tampons) - 1
         tag = n.tag
         if tag == "-text":
-            morceaux.append(n.text_content or "")
+            tampons[idx].append(n.text_content or "")
             continue
         if tag.startswith("-") or tag in techniques:
             continue
@@ -516,18 +576,22 @@ def _texte_editorial(racine: LexborNode, exclus: dict[int, str], techniques: set
             enfants.append(enfant)
             enfant = enfant.next
         if tag in BLOCS:
-            pile.append("\n")
-        pile.extend(reversed(enfants))
+            pile.append(("\n", idx))
+        pile.extend((e, idx) for e in reversed(enfants))
         if tag in BLOCS:
-            pile.append("\n")
-    lignes = (_espaces(l) for l in "".join(morceaux).split("\n"))
-    return "\n".join(l for l in lignes if l)
+            pile.append(("\n", idx))
+    segments = []
+    for info, tampon in zip(infos[1:], tampons[1:]):
+        texte = _lignes(tampon)
+        if texte:
+            segments.append(Segment(info[0], info[1], info[2], info[3], texte, len(MOT.findall(texte))))
+    return _lignes(tampons[0]), segments
 
 
 # ───────────── enregistrement ─────────────
 
 TABLES_EXTRACTION = ("titre", "lien", "image", "video", "caracteristique", "donnee_structuree", "bloc",
-                     "page_extraite")
+                     "segment", "page_extraite")
 
 
 def enregistrer_extraction(cx: sqlite3.Connection, page_id: int, pe: PageExtraite) -> None:
@@ -539,30 +603,37 @@ def enregistrer_extraction(cx: sqlite3.Connection, page_id: int, pe: PageExtrait
             "INSERT INTO page_extraite (page_id, version_extraction, extrait_le, type_page, langue, titre, "
             "meta_description, meta_robots, canonical, og_titre, og_description, og_image, h1, nb_h1, "
             "fil_ariane, texte_editorial, nb_mots, zones_exclues, date_publication, date_modification, "
-            "source_dates, open_graph) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "source_dates, open_graph, nb_mots_zones) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (page_id, VERSION_EXTRACTION, maintenant(), pe.type_page, pe.langue, pe.titre,
              pe.meta_description, pe.meta_robots, pe.canonical, pe.og_titre, pe.og_description,
              pe.og_image, pe.h1, pe.nb_h1, json.dumps(pe.fil_ariane, ensure_ascii=False),
              pe.texte_editorial, pe.nb_mots, json.dumps(pe.zones_exclues, ensure_ascii=False),
              pe.date_publication, pe.date_modification, pe.source_dates,
-             json.dumps(pe.open_graph, ensure_ascii=False)),
+             json.dumps(pe.open_graph, ensure_ascii=False), pe.nb_mots_zones),
         )
         cx.executemany(
-            "INSERT INTO titre (page_id, ordre, niveau, texte, zone_exclue, contexte) VALUES (?,?,?,?,?,?)",
-            [(page_id, i, t.niveau, t.texte, t.zone_exclue, t.contexte) for i, t in enumerate(pe.titres)],
+            "INSERT INTO segment (page_id, ordre, categorie, libelle, analyse_editoriale, exclu, texte, nb_mots) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            [(page_id, i, s.categorie, s.libelle, int(s.analyse_editoriale), int(s.exclu), s.texte, s.nb_mots)
+             for i, s in enumerate(pe.segments)],
+        )
+        cx.executemany(
+            "INSERT INTO titre (page_id, ordre, niveau, texte, zone_exclue, contexte, zone) VALUES (?,?,?,?,?,?,?)",
+            [(page_id, i, t.niveau, t.texte, t.zone_exclue, t.contexte, t.zone) for i, t in enumerate(pe.titres)],
         )
         cx.executemany(
             "INSERT INTO lien (page_id, ordre, href, url_absolue, texte, type_lien, interne, rel, zone_exclue, "
-            "contexte) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "contexte, zone) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             [(page_id, i, l.href, l.url_absolue, l.texte, l.type_lien,
-              None if l.interne is None else int(l.interne), l.rel, l.zone_exclue, l.contexte)
+              None if l.interne is None else int(l.interne), l.rel, l.zone_exclue, l.contexte, l.zone)
              for i, l in enumerate(pe.liens)],
         )
         cx.executemany(
             "INSERT INTO image (page_id, ordre, src, url_absolue, alt, alt_present, titre, largeur, hauteur, "
-            "zone_exclue, srcset, chargement, categorie, contexte) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "zone_exclue, srcset, chargement, fonction, contexte, zone, nature) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(page_id, i, im.src, im.url_absolue, im.alt, int(im.alt_present), im.titre, im.largeur,
-              im.hauteur, im.zone_exclue, im.srcset, im.chargement, im.categorie, im.contexte)
+              im.hauteur, im.zone_exclue, im.srcset, im.chargement, im.fonction, im.contexte, im.zone, im.nature)
              for i, im in enumerate(pe.images)],
         )
         cx.executemany(
